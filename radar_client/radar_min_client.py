@@ -2555,6 +2555,9 @@ class RadarClient:
         is_response = (frame.flags & 0x80) != 0
         direction = "app→esc" if not is_response else "esc→app(ack)"
         if self.can_device is not None:
+            # The ESC routes PC Assistant traffic (e.g. 0x1EF9) straight back onto CAN.
+            if frame.receiver == 0x0A:
+                return False
             # Transparent bridge: split the DUML bytes into 8B CAN chunks
             # ourselves so we can log each chunk individually (candump
             # parity) instead of relying on SocketCANDevice.send_stream.
