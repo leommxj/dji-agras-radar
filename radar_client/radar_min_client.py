@@ -28,7 +28,7 @@ PERCEPTION_1E61_ENTRY_LEN = 16
 
 MSG_NAMES = {
     0x03AF: "v1_03af_unknown",
-    0x03D7: "v1_03d7_unknown",
+    0x03D7: "recorder_rpc",
     0x0E01: "v1_0e01_unknown",
     0x1E09: "motor_enable",
     0x1E0A: "motor_disable",
@@ -254,6 +254,7 @@ class ClientConfig:
     replay_esc_loop: bool = True
     replay_esc_speed: float = 1.0
     replay_esc_only_motor: bool = False
+    sim_recorder: bool = False
 
 
 def build_v1_frame(msg_id: int, payload: bytes, seq: int, sender: int, receiver: int, flags: int) -> bytes:
@@ -1860,7 +1861,13 @@ class LivePlotter:
 class RadarClient:
     def __init__(self, config: ClientConfig) -> None:
         self.config = config
-        self.capture_root = self._init_capture_root(config.capture_dir)
+        try:
+            self.capture_root = self._init_capture_root(config.capture_dir)
+        except OSError as exc:
+            if not config.sim_recorder:
+                raise
+            print(f"[warn] capture disabled: {exc}")
+            self.capture_root = None
         self.plotter = self._init_plotter(config)
         self.start_monotonic = time.monotonic()
         self.control_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1978,6 +1985,17 @@ class RadarClient:
                     name = MOTOR_CMD_IDS.get(ci, "") if cs == 0x1E else ""
                     print(f"       cs=0x{cs:02X} ci=0x{ci:02X}"
                           f"{('(' + name + ')') if name else '':<22} x{cnt}")
+
+        self._last_record_id = 0
+        self._record_ids: dict[int, tuple[float, int]] = {}
+        self._recorder_log_fh = None
+        if config.sim_recorder and self.capture_root is not None:
+            path = self.capture_root / "recorder" / "rpc_03d7.jsonl"
+            try:
+                path.parent.mkdir(exist_ok=True)
+                self._recorder_log_fh = path.open("a", encoding="utf-8", buffering=1)
+            except OSError as exc:
+                print(f"[warn] recorder capture disabled: {exc}")
 
     def _init_plotter(self, config: ClientConfig) -> Optional[LivePlotter]:
         if not config.plot:
@@ -2264,6 +2282,9 @@ class RadarClient:
             print(f"[rx/v1] invalid frame from {peer[0]}:{peer[1]} len={len(data)}")
             print(hexdump(data[:64]))
             return
+        if (frame.msg_id == 0x03D7 and self.config.sim_recorder
+                and self._handle_recorder_rpc(frame, data, peer)):
+            return
         self._capture_v1_frame(frame, data)
         name = MSG_NAMES.get(frame.msg_id, "unknown")
         cmd_set = (frame.msg_id >> 8) & 0xFF
@@ -2287,6 +2308,78 @@ class RadarClient:
             print(summarize_avoidance_result(frame.msg_id, frame.payload))
         elif frame.payload:
             print(hexdump(frame.payload[: min(48, len(frame.payload))]))
+
+    def _record_id_for_seq(self, seq: int) -> int:
+        now = time.monotonic()
+        self._record_ids = {
+            key: entry for key, entry in self._record_ids.items() if now - entry[0] < 10
+        }
+        if seq not in self._record_ids:
+            self._last_record_id = self._last_record_id % 999 + 1
+            self._record_ids[seq] = (now, self._last_record_id)
+        return self._record_ids[seq][1]
+
+    def _handle_recorder_rpc(self, frame: V1Frame, raw: bytes, peer: tuple[str, int]) -> bool:
+        p = frame.payload
+        if (peer != (self.config.radar_ip, self.config.control_remote_port)
+                or frame.sender != 0x78 or frame.receiver != 0x1D
+                or len(p) < 3 or p[0] != 1):
+            return False
+        api, attr = p[1], p[2]
+        rx_time = time.time()
+        ack = None
+        if api == 2:
+            if frame.flags != 0 or attr & 1 or not 4 <= len(p) <= 987:
+                return False
+        elif frame.flags != 0x40:
+            return False
+        elif p == b"\x01\x09\x00":
+            ack = struct.pack("<H", self._record_id_for_seq(frame.seq))
+        elif api == 1:
+            if attr & 1:
+                if len(p) != 269 or p[3:5] != b"RD" or not p[5:9].isdigit() or p[9:13] != b".DAT":
+                    return False
+            elif len(p) != 259:
+                return False
+            ack = b""
+        elif api == 4 and attr & 1 and 10 <= len(p) <= 266:
+            # The block's local ID may differ from the ID used in the filename.
+            ack = p[5:9]
+        elif api == 10 and len(p) == 5:
+            ack = p[3:5]
+        else:
+            return False
+
+        # Send before capture so a slow or failing disk cannot withhold the ACK.
+        tx = None
+        if ack is not None:
+            reply = build_v1_frame(frame.msg_id, p[:3] + b"\0" + ack, frame.seq,
+                                   frame.receiver, frame.sender, frame.flags | 0x80)
+            try:
+                self.control_sock.sendto(reply, peer)
+                tx = reply
+            except OSError as exc:
+                print(f"[warn] recorder 1,{api} ACK failed: {exc}")
+        if self._recorder_log_fh is not None:
+            self._log_recorder_rpc(frame.seq, rx_time, raw, tx)
+        if tx and api == 4 and p[9] == 0:
+            print(f"[recorder] ACK sent for last config block {int.from_bytes(p[5:9], 'little')}")
+        return True
+
+    def _log_recorder_rpc(self, seq: int, rx_time: float, rx: bytes, tx: Optional[bytes]) -> None:
+        fh = self._recorder_log_fh
+        try:
+            for ts, direction, data in ((rx_time, "rx", rx), (time.time(), "tx", tx)):
+                if data is not None:
+                    row = {"ts": ts, "dir": direction, "seq": seq, "frame_hex": data.hex()}
+                    fh.write(json.dumps(row) + "\n")
+        except (OSError, ValueError) as exc:
+            print(f"[warn] recorder capture disabled: {exc}")
+            self._recorder_log_fh = None
+            try:
+                fh.close()
+            except OSError:
+                pass
 
     # ── CAN logging helpers ─────────────────────────────────────────────
     def _log_can_raw(self, can_id: int, data: bytes) -> None:
@@ -2436,7 +2529,7 @@ class RadarClient:
                 pass
             self.can_device = None
         # 4) Flush and close the capture log handles.
-        for attr in ("_can_raw_log_fh", "_can_duml_log_fh"):
+        for attr in ("_can_raw_log_fh", "_can_duml_log_fh", "_recorder_log_fh"):
             fh = getattr(self, attr, None)
             if fh is not None:
                 try:
@@ -2778,6 +2871,9 @@ def parse_args() -> ClientConfig:
     parser.add_argument("--receiver", type=lambda v: int(v, 0), default=0x00)
     parser.add_argument("--flags", type=lambda v: int(v, 0), default=0x00)
     parser.add_argument("--capture-dir")
+    parser.add_argument("--sim-recorder", action="store_true",
+                        help="Acknowledge radar recorder RPCs (0x03D7) on the bench. "
+                             "Use --capture-dir to save requests and replies as JSONL.")
     parser.add_argument("--plot", action="store_true")
     parser.add_argument("--plot-range-m", type=float, default=25.0)
     parser.add_argument("--plot-history-sec", type=float, default=3.0)
@@ -2903,6 +2999,7 @@ def parse_args() -> ClientConfig:
         receiver=args.receiver,
         flags=args.flags,
         capture_dir=args.capture_dir,
+        sim_recorder=args.sim_recorder,
         plot=args.plot,
         plot_range_m=args.plot_range_m,
         plot_history_sec=args.plot_history_sec,
@@ -2970,6 +3067,8 @@ def main() -> int:
     )
     if config.capture_dir:
         print(f"[cfg] capture_base={config.capture_dir}")
+    if config.sim_recorder:
+        print("[cfg] sim_recorder=on (0x03D7, single recording)")
     if config.plot:
         print(
             f"[cfg] live_plot=on range_m={config.plot_range_m} history_sec={config.plot_history_sec} "
