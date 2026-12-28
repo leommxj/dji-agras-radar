@@ -28,7 +28,7 @@ PERCEPTION_1E61_ENTRY_LEN = 16
 
 MSG_NAMES = {
     0x03AF: "v1_03af_unknown",
-    0x03D7: "v1_03d7_unknown",
+    0x03D7: "recorder_rpc",
     0x0E01: "v1_0e01_unknown",
     0x1E09: "motor_enable",
     0x1E0A: "motor_disable",
@@ -254,6 +254,7 @@ class ClientConfig:
     replay_esc_loop: bool = True
     replay_esc_speed: float = 1.0
     replay_esc_only_motor: bool = False
+    sim_recorder: bool = False
 
 
 def build_v1_frame(msg_id: int, payload: bytes, seq: int, sender: int, receiver: int, flags: int) -> bytes:
@@ -1860,7 +1861,13 @@ class LivePlotter:
 class RadarClient:
     def __init__(self, config: ClientConfig) -> None:
         self.config = config
-        self.capture_root = self._init_capture_root(config.capture_dir)
+        try:
+            self.capture_root = self._init_capture_root(config.capture_dir)
+        except OSError as exc:
+            if not config.sim_recorder:
+                raise
+            print(f"[warn] capture disabled: {exc}")
+            self.capture_root = None
         self.plotter = self._init_plotter(config)
         self.start_monotonic = time.monotonic()
         self.control_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1978,6 +1985,17 @@ class RadarClient:
                     name = MOTOR_CMD_IDS.get(ci, "") if cs == 0x1E else ""
                     print(f"       cs=0x{cs:02X} ci=0x{ci:02X}"
                           f"{('(' + name + ')') if name else '':<22} x{cnt}")
+
+        self._last_record_id = 0
+        self._record_ids: dict[int, tuple[float, int]] = {}
+        self._recorder_log_fh = None
+        if config.sim_recorder and self.capture_root is not None:
+            path = self.capture_root / "recorder" / "rpc_03d7.jsonl"
+            try:
+                path.parent.mkdir(exist_ok=True)
+                self._recorder_log_fh = path.open("a", encoding="utf-8", buffering=1)
+            except OSError as exc:
+                print(f"[warn] recorder capture disabled: {exc}")
 
     def _init_plotter(self, config: ClientConfig) -> Optional[LivePlotter]:
         if not config.plot:
@@ -2264,6 +2282,9 @@ class RadarClient:
             print(f"[rx/v1] invalid frame from {peer[0]}:{peer[1]} len={len(data)}")
             print(hexdump(data[:64]))
             return
+        if (frame.msg_id == 0x03D7 and self.config.sim_recorder
+                and self._handle_recorder_rpc(frame, data, peer)):
+            return
         self._capture_v1_frame(frame, data)
         name = MSG_NAMES.get(frame.msg_id, "unknown")
         cmd_set = (frame.msg_id >> 8) & 0xFF
@@ -2279,185 +2300,6 @@ class RadarClient:
         if cmd_set == 0x1E and cmd_id in MOTOR_CMD_IDS:
             if self._handle_motor_cmd(frame, data, cmd_id):
                 return
-        # Recorder RPC 1,9: allocate a local recording identifier.
-        if (frame.msg_id == 0x03D7 and frame.sender == 0x78
-                and frame.receiver == 0x1D and frame.flags == 0x40
-                and frame.payload == b"\x01\x09\x00"
-                and peer == (self.config.radar_ip, self.config.control_remote_port)):
-            try:
-                now = time.monotonic()
-                cached = getattr(self, "_recorder_name_reply", None)
-                if cached and cached[0] == frame.seq and now - cached[1] < 10:
-                    record_id = cached[2]
-                else:
-                    root = Path.home() / "radar_rpc_records"
-                    root.mkdir(exist_ok=True)
-                    for record_id in range(1, 1000):
-                        try:
-                            with (root / f"RD{record_id:04d}.DAT").open("xb"):
-                                pass
-                            break
-                        except FileExistsError:
-                            continue
-                    else:
-                        raise OSError("no free recording identifier")
-                    self._recorder_name_reply = (frame.seq, now, record_id)
-                self.send_v1(0x03D7, b"\x01\x09\x00" + struct.pack("<BH", 0, record_id),
-                             "recorder_name_ack", sender=frame.receiver,
-                             receiver=frame.sender, flags=0x80, seq=frame.seq)
-            except OSError as exc:
-                print(f"[recorder] name allocation/reply failed: {exc}")
-            return
-        # Recorder RPC 1,1: persist the 266-byte creation record.
-        if (frame.msg_id == 0x03D7 and frame.sender == 0x78
-                and frame.receiver == 0x1D and frame.flags == 0x40
-                and len(frame.payload) == 269
-                and frame.payload[:2] == b"\x01\x01"
-                and (frame.payload[2] & 1) == 1
-                and peer == (self.config.radar_ip, self.config.control_remote_port)):
-            try:
-                body = frame.payload[3:]
-                name = body[:10].decode("ascii")
-                if (not name.startswith("RD") or not name.endswith(".DAT")
-                        or not name[2:6].isdigit()):
-                    raise ValueError("unexpected recording filename")
-                path = Path.home() / "radar_rpc_records" / name
-                # The file must have been reserved by RPC 1,9.
-                header = body[10:]
-                with path.open("r+b") as f:
-                    existing = f.read(len(header) + 1)
-                    if not existing:
-                        f.seek(0)
-                        f.write(header)
-                        f.flush()
-                    elif existing != header:
-                        raise ValueError("record already contains different data")
-                self.send_v1(0x03D7, b"\x01\x01\x00\x00",
-                             "recorder_create_ack", sender=frame.receiver,
-                             receiver=frame.sender, flags=0x80, seq=frame.seq)
-            except (OSError, ValueError) as exc:
-                print(f"[recorder] create/reply failed: {exc}")
-            return
-        # Recorder RPC 1,4: write an acknowledged recorder data block.
-        if (frame.msg_id == 0x03D7 and frame.sender == 0x78
-                and frame.receiver == 0x1D and frame.flags == 0x40
-                and 10 <= len(frame.payload) <= 266
-                and frame.payload[:2] == b"\x01\x04"
-                and (frame.payload[2] & 1) == 1
-                and peer == (self.config.radar_ip, self.config.control_remote_port)):
-            try:
-                record_id, block_no, block_flag = struct.unpack_from("<HIB", frame.payload, 3)
-                data_block = frame.payload[10:]
-                if not 1 <= record_id <= 999 or block_no > 65535:
-                    raise ValueError("unexpected recorder identifier or block number")
-                path = Path.home() / "radar_rpc_records" / f"RD{record_id:04d}.DAT"
-                # Empty terminal block: no data to append. The firmware
-                # accepts the returned block index even for this marker.
-                if not data_block and block_flag == 0:
-                    if not path.is_file() or path.stat().st_size < 256:
-                        raise ValueError("recording header missing")
-                    marker = path.with_suffix(f".end-{block_no:05d}")
-                    marker.touch(exist_ok=True)
-                    self.send_v1(0x03D7, b"\x01\x04\x00" + struct.pack("<BI", 0, block_no),
-                                 "recorder_empty_block_ack", sender=frame.receiver,
-                                 receiver=frame.sender, flags=0x80, seq=frame.seq)
-                    return
-                # Persist the offset and bytes for retry-safe writes. A marker
-                # is created before writing the DAT, so a retry can repair a
-                # partial write without appending a duplicate block.
-                journal = path.with_suffix(".blocks")
-                with path.open("r+b") as f:
-                    f.seek(0, 2)
-                    end = f.tell()
-                    if end < 256:
-                        raise ValueError("recording header missing")
-                    journal.mkdir(exist_ok=True)
-                    marker = journal / f"{block_no:05d}.bin"
-                    if marker.exists():
-                        previous = marker.read_bytes()
-                        if len(previous) < 8 or previous[8:] != data_block:
-                            raise ValueError("conflicting retransmitted recorder block")
-                        offset = struct.unpack_from("<Q", previous)[0]
-                    else:
-                        if block_no == 0:
-                            if end != 256:
-                                raise ValueError("unexpected data before initial block")
-                        else:
-                            previous = (journal / f"{block_no - 1:05d}.bin").read_bytes()
-                            if len(previous) < 8 or end != struct.unpack_from("<Q", previous)[0] + len(previous) - 8:
-                                raise ValueError("previous recorder block incomplete")
-                        offset = end
-                        temporary = marker.with_suffix(".tmp")
-                        temporary.write_bytes(struct.pack("<Q", offset) + data_block)
-                        temporary.replace(marker)
-                    if offset < 256 or offset > end:
-                        raise ValueError("invalid recorder block offset")
-                    f.seek(offset)
-                    existing = f.read(len(data_block))
-                    if existing != data_block:
-                        if end > offset + len(data_block) or not data_block.startswith(existing):
-                            raise ValueError("conflicting recorder file data")
-                        f.seek(offset)
-                        if f.write(data_block) != len(data_block):
-                            raise OSError("short recorder write")
-                        f.flush()
-                self.send_v1(0x03D7, b"\x01\x04\x00" + struct.pack("<BI", 0, block_no),
-                             "recorder_write_ack", sender=frame.receiver,
-                             receiver=frame.sender, flags=0x80, seq=frame.seq)
-            except (OSError, ValueError) as exc:
-                print(f"[recorder] write/reply failed: {exc}")
-            return
-        # Recorder RPC 1,2: unacknowledged raw data. The sender drains its
-        # ring buffer (0x23DA0/0x23EE8) and supplies no outer record ID.
-        # Preserve frame boundaries separately; do not guess a DAT mapping.
-        if (frame.msg_id == 0x03D7 and frame.sender == 0x78
-                and frame.receiver == 0x1D and frame.flags == 0x00
-                and 3 < len(frame.payload) <= 987
-                and frame.payload[:2] == b"\x01\x02"
-                and (frame.payload[2] & 1) == 0
-                and peer == (self.config.radar_ip, self.config.control_remote_port)):
-            try:
-                root = Path.home() / "radar_rpc_records"
-                root.mkdir(exist_ok=True)
-                stream = getattr(self, "_recorder_raw_stream", None)
-                if stream is None:
-                    stream = root / f"rpc_1_2_{time.time_ns()}.bin"
-                    self._recorder_raw_stream = stream
-                # Local capture format: uint64 UTC ns, uint16 DUML sequence,
-                # uint16 payload length, then the complete RPC payload.
-                packet = struct.pack("<QHH", time.time_ns(), frame.seq,
-                                     len(frame.payload)) + frame.payload
-                with stream.open("ab") as f:
-                    if f.write(packet) != len(packet):
-                        raise OSError("short raw recorder write")
-                # Fire-and-forget path: no ACK (0x24944/0x249F4).
-            except OSError as exc:
-                print(f"[recorder] raw capture failed: {exc}")
-            return
-        # Recorder RPC 1,10: push an existing recording name/index.
-        # 0x23C30 constructs a 2-byte ID; 0x23634 checks response status
-        # and reads the returned 16-bit identifier. Only acknowledge IDs
-        # belonging to this local recorder, never replace an existing DAT.
-        if (frame.msg_id == 0x03D7 and frame.sender == 0x78
-                and frame.receiver == 0x1D and frame.flags == 0x40
-                and len(frame.payload) == 5
-                and frame.payload[:2] == b"\x01\x0a"
-                and peer == (self.config.radar_ip, self.config.control_remote_port)):
-            try:
-                record_id = struct.unpack_from("<H", frame.payload, 3)[0]
-                root = Path.home() / "radar_rpc_records"
-                path = root / f"RD{record_id:04d}.DAT"
-                if not 1 <= record_id <= 999 or not path.is_file():
-                    raise ValueError(f"unknown local recording index {record_id}")
-                # Persist the accepted association without truncating data.
-                marker = root / f"RD{record_id:04d}.pushed"
-                marker.touch(exist_ok=True)
-                self.send_v1(0x03D7, b"\x01\x0a\x00" + struct.pack("<BH", 0, record_id),
-                             "recorder_push_name_ack", sender=frame.receiver,
-                             receiver=frame.sender, flags=0x80, seq=frame.seq)
-            except (OSError, ValueError) as exc:
-                print(f"[recorder] push name/reply failed: {exc}")
-            return
         if frame.msg_id == 0x1EFD:
             self._handle_data_transfer(frame)
         elif frame.msg_id in (0x1E62, 0x1E32) and len(frame.payload) == 116:
@@ -2466,6 +2308,78 @@ class RadarClient:
             print(summarize_avoidance_result(frame.msg_id, frame.payload))
         elif frame.payload:
             print(hexdump(frame.payload[: min(48, len(frame.payload))]))
+
+    def _record_id_for_seq(self, seq: int) -> int:
+        now = time.monotonic()
+        self._record_ids = {
+            key: entry for key, entry in self._record_ids.items() if now - entry[0] < 10
+        }
+        if seq not in self._record_ids:
+            self._last_record_id = self._last_record_id % 999 + 1
+            self._record_ids[seq] = (now, self._last_record_id)
+        return self._record_ids[seq][1]
+
+    def _handle_recorder_rpc(self, frame: V1Frame, raw: bytes, peer: tuple[str, int]) -> bool:
+        p = frame.payload
+        if (peer != (self.config.radar_ip, self.config.control_remote_port)
+                or frame.sender != 0x78 or frame.receiver != 0x1D
+                or len(p) < 3 or p[0] != 1):
+            return False
+        api, attr = p[1], p[2]
+        rx_time = time.time()
+        ack = None
+        if api == 2:
+            if frame.flags != 0 or attr & 1 or not 4 <= len(p) <= 987:
+                return False
+        elif frame.flags != 0x40:
+            return False
+        elif p == b"\x01\x09\x00":
+            ack = struct.pack("<H", self._record_id_for_seq(frame.seq))
+        elif api == 1:
+            if attr & 1:
+                if len(p) != 269 or p[3:5] != b"RD" or not p[5:9].isdigit() or p[9:13] != b".DAT":
+                    return False
+            elif len(p) != 259:
+                return False
+            ack = b""
+        elif api == 4 and attr & 1 and 10 <= len(p) <= 266:
+            # The block's local ID may differ from the ID used in the filename.
+            ack = p[5:9]
+        elif api == 10 and len(p) == 5:
+            ack = p[3:5]
+        else:
+            return False
+
+        # Send before capture so a slow or failing disk cannot withhold the ACK.
+        tx = None
+        if ack is not None:
+            reply = build_v1_frame(frame.msg_id, p[:3] + b"\0" + ack, frame.seq,
+                                   frame.receiver, frame.sender, frame.flags | 0x80)
+            try:
+                self.control_sock.sendto(reply, peer)
+                tx = reply
+            except OSError as exc:
+                print(f"[warn] recorder 1,{api} ACK failed: {exc}")
+        if self._recorder_log_fh is not None:
+            self._log_recorder_rpc(frame.seq, rx_time, raw, tx)
+        if tx and api == 4 and p[9] == 0:
+            print(f"[recorder] ACK sent for last config block {int.from_bytes(p[5:9], 'little')}")
+        return True
+
+    def _log_recorder_rpc(self, seq: int, rx_time: float, rx: bytes, tx: Optional[bytes]) -> None:
+        fh = self._recorder_log_fh
+        try:
+            for ts, direction, data in ((rx_time, "rx", rx), (time.time(), "tx", tx)):
+                if data is not None:
+                    row = {"ts": ts, "dir": direction, "seq": seq, "frame_hex": data.hex()}
+                    fh.write(json.dumps(row) + "\n")
+        except (OSError, ValueError) as exc:
+            print(f"[warn] recorder capture disabled: {exc}")
+            self._recorder_log_fh = None
+            try:
+                fh.close()
+            except OSError:
+                pass
 
     # ── CAN logging helpers ─────────────────────────────────────────────
     def _log_can_raw(self, can_id: int, data: bytes) -> None:
@@ -2615,7 +2529,7 @@ class RadarClient:
                 pass
             self.can_device = None
         # 4) Flush and close the capture log handles.
-        for attr in ("_can_raw_log_fh", "_can_duml_log_fh"):
+        for attr in ("_can_raw_log_fh", "_can_duml_log_fh", "_recorder_log_fh"):
             fh = getattr(self, attr, None)
             if fh is not None:
                 try:
@@ -2957,6 +2871,9 @@ def parse_args() -> ClientConfig:
     parser.add_argument("--receiver", type=lambda v: int(v, 0), default=0x00)
     parser.add_argument("--flags", type=lambda v: int(v, 0), default=0x00)
     parser.add_argument("--capture-dir")
+    parser.add_argument("--sim-recorder", action="store_true",
+                        help="Acknowledge radar recorder RPCs (0x03D7) on the bench. "
+                             "Use --capture-dir to save requests and replies as JSONL.")
     parser.add_argument("--plot", action="store_true")
     parser.add_argument("--plot-range-m", type=float, default=25.0)
     parser.add_argument("--plot-history-sec", type=float, default=3.0)
@@ -3082,6 +2999,7 @@ def parse_args() -> ClientConfig:
         receiver=args.receiver,
         flags=args.flags,
         capture_dir=args.capture_dir,
+        sim_recorder=args.sim_recorder,
         plot=args.plot,
         plot_range_m=args.plot_range_m,
         plot_history_sec=args.plot_history_sec,
@@ -3149,6 +3067,8 @@ def main() -> int:
     )
     if config.capture_dir:
         print(f"[cfg] capture_base={config.capture_dir}")
+    if config.sim_recorder:
+        print("[cfg] sim_recorder=on (0x03D7, single recording)")
     if config.plot:
         print(
             f"[cfg] live_plot=on range_m={config.plot_range_m} history_sec={config.plot_history_sec} "
