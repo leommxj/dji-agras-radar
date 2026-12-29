@@ -23,7 +23,7 @@
 #include <linux/firmware.h>
 #include <linux/sched.h>
 #include <linux/circ_buf.h>
-#include <net/cfg80211.h>
+#include "compat.h"
 #include "htc.h"
 #include "wmi.h"
 #include "bmi.h"

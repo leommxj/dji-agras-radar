@@ -21,8 +21,6 @@
 #include "hif-ops.h"
 #include "trace.h"
 
-#include <linux/unaligned.h>
-
 #define CALC_TXRX_PADDED_LEN(dev, len)  (__ALIGN_MASK((len), (dev)->block_mask))
 
 static void ath6kl_htc_mbox_cleanup(struct htc_target *target);
