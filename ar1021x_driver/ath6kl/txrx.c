@@ -1430,6 +1430,7 @@ void ath6kl_rx(struct htc_target *target, struct htc_packet *packet)
 			dev_kfree_skb(skb);
 			return;
 		}
+		WRITE_ONCE(conn->last_rx, jiffies);
 
 		/*
 		 * If there is a change in PS state of the STA,

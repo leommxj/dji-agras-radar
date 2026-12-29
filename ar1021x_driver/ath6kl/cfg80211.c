@@ -1119,7 +1119,7 @@ void ath6kl_cfg80211_ch_switch_notify(struct ath6kl_vif *vif, int freq,
 					NL80211_CHAN_HT20 : NL80211_CHAN_NO_HT);
 
 	wiphy_lock(vif->ar->wiphy);
-	cfg80211_ch_switch_notify(vif->ndev, &chandef, 0);
+	ath6kl_ch_switch_notify(vif->ndev, &chandef);
 	wiphy_unlock(vif->ar->wiphy);
 }
 
@@ -1376,7 +1376,8 @@ void ath6kl_cfg80211_tkip_micerr_event(struct ath6kl_vif *vif, u8 keyid,
 				     GFP_KERNEL);
 }
 
-static int ath6kl_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx,
+static int ath6kl_cfg80211_set_wiphy_params(struct wiphy *wiphy,
+					    ATH6KL_RADIO_PARAM
 					    u32 changed)
 {
 	struct ath6kl *ar = (struct ath6kl *)wiphy_priv(wiphy);
@@ -1406,7 +1407,7 @@ static int ath6kl_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx,
 
 static int ath6kl_cfg80211_set_txpower(struct wiphy *wiphy,
 				       struct wireless_dev *wdev,
-				       int radio_idx,
+				       ATH6KL_RADIO_PARAM
 				       enum nl80211_tx_power_setting type,
 				       int mbm)
 {
@@ -1443,8 +1444,8 @@ static int ath6kl_cfg80211_set_txpower(struct wiphy *wiphy,
 
 static int ath6kl_cfg80211_get_txpower(struct wiphy *wiphy,
 				       struct wireless_dev *wdev,
-				       int radio_idx,
-				       unsigned int link_id,
+				       ATH6KL_RADIO_PARAM
+				       ATH6KL_TX_POWER_LINK_PARAM
 				       int *dbm)
 {
 	struct ath6kl *ar = (struct ath6kl *)wiphy_priv(wiphy);
@@ -1785,6 +1786,19 @@ static int ath6kl_get_station(struct wiphy *wiphy, struct net_device *dev,
 	s32 rate;
 	int ret;
 	u8 mcs;
+
+	if (vif->nw_type == AP_NETWORK) {
+		struct ath6kl_sta *sta = ath6kl_find_sta(vif, mac);
+		unsigned long last_rx;
+
+		if (!sta)
+			return -ENOENT;
+
+		last_rx = READ_ONCE(sta->last_rx);
+		sinfo->inactive_time = jiffies_to_msecs(jiffies - last_rx);
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
+		return 0;
+	}
 
 	if (memcmp(mac, vif->bssid, ETH_ALEN) != 0)
 		return -ENOENT;
@@ -3245,7 +3259,8 @@ static int ath6kl_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
 					wait, buf, len, no_cck);
 }
 
-static int ath6kl_get_antenna(struct wiphy *wiphy, int radio_idx,
+static int ath6kl_get_antenna(struct wiphy *wiphy,
+			      ATH6KL_RADIO_PARAM
 			      u32 *tx_ant, u32 *rx_ant)
 {
 	struct ath6kl *ar = wiphy_priv(wiphy);

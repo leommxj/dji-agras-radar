@@ -23,7 +23,7 @@
 #include <linux/firmware.h>
 #include <linux/sched.h>
 #include <linux/circ_buf.h>
-#include <net/cfg80211.h>
+#include "compat.h"
 #include "htc.h"
 #include "wmi.h"
 #include "bmi.h"
@@ -412,6 +412,7 @@ struct ath6kl_mgmt_buff {
 };
 
 struct ath6kl_sta {
+	unsigned long last_rx;
 	u16 sta_flags;
 	u8 mac[ETH_ALEN];
 	u8 aid;
@@ -930,7 +931,7 @@ struct htc_packet *ath6kl_alloc_amsdu_rxbuf(struct htc_target *target,
 void aggr_module_destroy(struct aggr_info *aggr_info);
 void aggr_reset_state(struct aggr_info_conn *aggr_conn);
 
-struct ath6kl_sta *ath6kl_find_sta(struct ath6kl_vif *vif, u8 *node_addr);
+struct ath6kl_sta *ath6kl_find_sta(struct ath6kl_vif *vif, const u8 *node_addr);
 struct ath6kl_sta *ath6kl_find_sta_by_aid(struct ath6kl *ar, u8 aid);
 
 void ath6kl_ready_event(void *devt, u8 *datap, u32 sw_ver, u32 abi_ver,

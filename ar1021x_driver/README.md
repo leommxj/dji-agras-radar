@@ -22,13 +22,15 @@ sudo make install
 
 固件文件需放置于 `/lib/firmware/ath6k/AR6004/hw3.0/`（至少需要 `fw.ram.bin` 和 `bdata.bin`）。
 
-## 基于内核版本
+## 内核兼容性
 
-Linux v6.17 (`drivers/net/wireless/ath/ath6kl/`)
+源码基于 Linux v6.17 的 `drivers/net/wireless/ath/ath6kl/`。内核接口适配集中在 `ath6kl/compat.h`。
+已用 Ubuntu 24.04 的 6.8、6.11、6.14、6.17 和 7.0 内核头文件编译通过。
+默认针对当前内核编译。已安装其他版本的头文件时，可指定目标，例如 `make KERNELDIR=/lib/modules/6.17.0-20-generic/build`。
 
 ## 修改内容
 
-相对于 v6.17 主线 ath6kl 共 6 处修改（涉及 5 个文件）：
+除内核兼容和 AP 客户端空闲时间统计外，原有的 6 处修改如下。
 
 ### 1. 添加 USB 设备 ID (`usb.c`)
 
