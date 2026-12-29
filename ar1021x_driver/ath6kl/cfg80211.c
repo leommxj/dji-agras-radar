@@ -1786,6 +1786,19 @@ static int ath6kl_get_station(struct wiphy *wiphy, struct net_device *dev,
 	int ret;
 	u8 mcs;
 
+	if (vif->nw_type == AP_NETWORK) {
+		struct ath6kl_sta *sta = ath6kl_find_sta(vif, mac);
+		unsigned long last_rx;
+
+		if (!sta)
+			return -ENOENT;
+
+		last_rx = READ_ONCE(sta->last_rx);
+		sinfo->inactive_time = jiffies_to_msecs(jiffies - last_rx);
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME);
+		return 0;
+	}
+
 	if (memcmp(mac, vif->bssid, ETH_ALEN) != 0)
 		return -ENOENT;
 
