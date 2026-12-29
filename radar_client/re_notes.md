@@ -286,16 +286,17 @@ CAN-less bench — root cause is upstream (encoder feedback).
 #### 6.4.2 `cmd_flight_pos_handler` (0x1E21) field map
 
 ```
-[0..15]  4× f32 quaternion
-[16..27] 6× int16 position+velocity (×0.001 m / m/s)
-[28..33] 3× int16 aux (×0.01)
+[0..15]  4× f32 quaternion (w, x, y, z)
+[16..27] 6× int16 angular rates and accelerations (×0.001)
+[28..33] 3× int16 velocity (×0.01 m/s), client aux_x/y/z
+[34..37] f32 barometric height (m)
 [38]     flight_mode → g_flight_mode_from_fc (byte_283295) and byte_122090
 [39]     bitfield: b0 → unk_283294, b3 → unk_283297
-[40..47] double latitude
-[48..55] double longitude
-[56]     GPS valid byte → unk_283296
-[57..64] double timestamp
-[65]     pose tag → unk_2832A0
+[40..47] double latitude (rad)
+[48..55] double longitude (rad)
+[56]     FC counter → unk_283296
+[57..64] u64 FC time (µs)
+[65]     sync flag → unk_2832A0
 ```
 
 At end: `unk_28453C = 1` (keepalive tick).
@@ -304,14 +305,26 @@ At end: `unk_28453C = 1` (keepalive tick).
 
 | Addr        | Name                               | Notes                                                 |
 |-------------|------------------------------------|-------------------------------------------------------|
-| `sub_3FBAC` | `fusion_avoid_periodic_build_and_send_1E62_1E32` | Every 6th periodic tick. Payload @ `0x284548`, size 116 B. See §7 of `radar_link_protocols.md` for layout |
-| `sub_50A54` | `avoid_entries_build_16_sectors`   | Fills 16 × 6 B sector entries. Default = (0x28, 9000 cdeg, 0, 10000 cm) |
+| `sub_3FBAC` | `fusion_avoid_periodic_build_and_send_1E62_1E32` | Every 6th periodic tick. Payload @ `0x284548`, size 116 B. See §4 of `radar_link_protocols.md` for layout |
+| `sub_50A54` | `avoid_entries_build_16_sectors`   | Fills 16 × 6 B sector entries. Default = (9000 cdeg, 0, 10000 cm) |
 | `sub_5BEB4` | `copy_avoidance_state_from_global` | memcpy 0x224 B from `unk_CD44330` |
-| `sub_5494C` | 1.6 m height gate                  | Invoked from `fusion_periodic_callback` (10 s). See §10.2 |
+| `sub_5494C` | Tracking and 1.6 m height gate     | Called by `0x3FE78` every 10 ms. See §10.2 |
 | `sub_586A8` | `ground_points_height_fusion_periodic_publish` | Maintains Kalman filter `dword_17737C`; emits `count=0` 1E61 keepalives when both gates pass |
 | `sub_583D8` | measurement input to height Kalman | Called from `pcl_avoidance_main_process` |
 | `sub_565E4` | ground-plane fit                   | Produces `flt_CC627F8`; `fabsf` of this = measurement |
 | `sub_58304` | loads `flt_CACBDB0` from `dword_17737C` | |
+
+`0x5141C` updates 64 slots at `0xCAC8200` (148 bytes each). It first
+subtracts 0.01 × velocity from each position. `0x52D10` associates
+detections and `0x51844` applies the quality thresholds in
+[Tracking and publication](radar_link_protocols.md#tracking-and-publication).
+
+`0x54A70` logs occupied slots as `0x3140+i` (`<7fHBB`). The floats are
+XYZ, power, quality, global target quality and association radius.
+The last fields are detection index, direction and global target index.
+The recorder skips the validity byte at slot +34. To identify which
+track won a sector, read the 16 u16 values at `0x3092` offset 96.
+Values 1–64 refer to slots 0–63.
 
 ### 6.6 Perception senders (outbound)
 
@@ -479,16 +492,17 @@ Active detection box: range bins [1..31] × lateral bins [12..52] =
 if (byte_1724C6 == 2) {                  // flight_mode == 2
     if (++word_CACDEB2 > 300)             // >300 → bypass
         word_CACDEB2 = 301;               // clamp
-    else if (flt_CACBDB0 < 1.6)           // height < 1.6 m
+    else if (flt_CACBDB0 < 1.6) {
         memset(avoidance_data, 0, ...);
         memset(sector_data, 0, ...);
         goto skip_processing;
+    }
 }
 ```
 
-Counter at `word_CACDEB2` increments each 10-s callback; bypass after
-300 ticks (≈ 50 min continuous flight_mode=2). Counter resets when
-flight_mode leaves {2, 4}.
+`word_CACDEB2` increments on each 10 ms tick in mode 2. Tick 301
+bypasses the check after about 3 s. Mode 4 holds the counter.
+Leaving modes 2 and 4 resets it.
 
 Possible static patches (bench only):
 

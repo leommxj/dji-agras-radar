@@ -48,14 +48,14 @@ _T16 = [
     15843,11370,7921,3960,
 ]
 
-def _crc8(data: bytes) -> int:
-    c = 0x77
+def _crc8(data: bytes, init: int = 0x77) -> int:
+    c = init & 0xFF
     for b in data:
         c = _T8[c ^ b]
     return c
 
-def _crc16(data: bytes) -> int:
-    c = 0x3692
+def _crc16(data: bytes, init: int = 0x3692) -> int:
+    c = init & 0xFFFF
     for b in data:
         c = _T16[(c & 0xFF) ^ b] ^ (c >> 8)
     return c

@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 import json
 import math
 import numpy as np
 import select
+import signal
 import socket
 import struct
 import time
@@ -15,8 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-DJI_CRC8_INIT = 0x77
-DJI_CRC16_INIT = 0x3692
+if __package__:
+    from .duml_gen import _crc8 as dji_crc8, _crc16 as dji_crc16
+else:
+    from duml_gen import _crc8 as dji_crc8, _crc16 as dji_crc16
+
 V1_HEADER_LEN = 11
 V1_TAIL_LEN = 2
 V2_HEADER_CRC_OFFSET = 23
@@ -24,7 +30,7 @@ V2_MSG_OFFSET = 24
 V2_PAYLOAD_OFFSET = 27
 V2_MIN_FRAME_LEN = 29
 PERCEPTION_1E61_HEADER_LEN = 69
-PERCEPTION_1E61_ENTRY_LEN = 16
+PERCEPTION_POINT = struct.Struct("<HfffH")
 
 MSG_NAMES = {
     0x03AF: "v1_03af_unknown",
@@ -33,6 +39,7 @@ MSG_NAMES = {
     0x1E09: "motor_enable",
     0x1E0A: "motor_disable",
     0x1E0B: "radar_imu_inter_pack",
+    0x1E0D: "angle_sync",
     0x1E0F: "motor_bottom_data_pack",  # ESC→app periodic feedback (44B)
     0x1E21: "flight_pos",
     0x1E22: "flight_ctrl",
@@ -50,7 +57,7 @@ MSG_NAMES = {
     0x1EFC: "req_or_terminate_data",
     0x1EFD: "data_transfer_reply",
     0x1EFE: "motor_state_query",     # app↔ESC internal-state get
-    0xF000: "blackbox_v2",
+    0x00F0: "blackbox_v2",
     0x2243: "v1_2243_unknown",
 }
 
@@ -62,6 +69,7 @@ MSG_NAMES = {
 MOTOR_CMD_IDS = {
     0x09: "motor_enable",
     0x0A: "motor_disable",
+    0x0D: "angle_sync",
     0x0F: "bottom_data_pack",
     0x80: "motor_speed",
     0x81: "motor_source_pos",
@@ -81,30 +89,6 @@ PERCEPTION_DDS_HINTS = {
     0: "/device/payload/2/data/radar_data_ground (tentative)",
     2: "/device/payload/2/data/radar_data_obstacle (tentative)",
 }
-
-
-def dji_crc8(data: bytes, init: int = DJI_CRC8_INIT) -> int:
-    crc = init & 0xFF
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 0x01:
-                crc = ((crc >> 1) ^ 0x8C) & 0xFF
-            else:
-                crc = (crc >> 1) & 0xFF
-    return crc
-
-
-def dji_crc16(data: bytes, init: int = DJI_CRC16_INIT) -> int:
-    crc = init & 0xFFFF
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            if crc & 0x0001:
-                crc = ((crc >> 1) ^ 0x8408) & 0xFFFF
-            else:
-                crc = (crc >> 1) & 0xFFFF
-    return crc
 
 
 @dataclass
@@ -369,13 +353,8 @@ def parse_fixed_hex_payload(spec: str, expected_len: int) -> bytes:
     return data
 
 
-def build_time_sync_payload(counter: int) -> bytes:
-    payload = bytearray(82)
-    struct.pack_into("<I", payload, 0, counter & 0xFFFFFFFF)
-    payload[4] = 1
-    payload[5] = 0
-    struct.pack_into("<H", payload, 6, 0)
-    return bytes(payload)
+def build_time_sync_payload(counter: int, pose: bytes) -> bytes:
+    return struct.pack("<IB3x", counter & 0xFFFFFFFF, 1) + pose[57:65] + pose
 
 
 def build_flight_ctrl_payload(sub_id: int, start_motor: bool) -> bytes:
@@ -634,60 +613,21 @@ def perception_subtype_name(subtype: int) -> str:
 def decode_perception_1e61_entries(payload: bytes) -> tuple[int, list[dict[str, Any]]]:
     if len(payload) < PERCEPTION_1E61_HEADER_LEN:
         raise ValueError(f"payload too short: {len(payload)}")
-    body_len = len(payload) - PERCEPTION_1E61_HEADER_LEN
-    if body_len % PERCEPTION_1E61_ENTRY_LEN != 0:
-        raise ValueError(f"unexpected body length: {body_len}")
-    subtype = payload[65]
-    count = body_len // PERCEPTION_1E61_ENTRY_LEN
-    body = payload[PERCEPTION_1E61_HEADER_LEN:]
-    entries: list[dict[str, Any]] = []
-    for index in range(count):
-        entry = body[index * PERCEPTION_1E61_ENTRY_LEN:(index + 1) * PERCEPTION_1E61_ENTRY_LEN]
-        if subtype == 0:
-            # ground_points: same layout as wire — uint16 id, 3×float xyz, uint16 metric
-            item_id, x_m, y_m, z_m, metric = struct.unpack_from("<HfffH", entry, 0)
-            entries.append(
-                {
-                    "index": index,
-                    "id": item_id,
-                    "x_m": x_m,
-                    "y_m": y_m,
-                    "z_m": z_m,
-                    "metric": metric,
-                }
-            )
-        elif subtype == 1:
-            item_id, x_m, y_m, z_m, metric = struct.unpack_from("<HfffH", entry, 0)
-            entries.append(
-                {
-                    "index": index,
-                    "id": item_id,
-                    "x_m": x_m,
-                    "y_m": y_m,
-                    "z_m": z_m,
-                    "metric": metric,
-                }
-            )
-        elif subtype == 2:
-            # pcla entries share the ground/wire float xyz layout; earlier
-            # revisions mis-decoded this as int32 and produced bit-pattern
-            # numbers like -1071113679 which are the IEEE-754 bits of
-            # values around ±2..6 m. Confirmed by reinterpreting captured
-            # cap1 entries: int32 -1071113679 → float -2.627 m (xy range).
-            item_id, x_m, y_m, z_m, metric = struct.unpack_from("<HfffH", entry, 0)
-            entries.append(
-                {
-                    "index": index,
-                    "id": item_id,
-                    "x_m": x_m,
-                    "y_m": y_m,
-                    "z_m": z_m,
-                    "metric": metric,
-                }
-            )
-        else:
-            entries.append({"index": index, "raw_hex": entry.hex()})
-    return subtype, entries
+    count = struct.unpack_from("<H", payload, 3)[0]
+    subtype = struct.unpack_from("<I", payload, 65)[0]
+    body = memoryview(payload)[PERCEPTION_1E61_HEADER_LEN:]
+    size = PERCEPTION_POINT.size
+    if len(body) != count * size:
+        raise ValueError(f"0x1E61 declares {count} points but carries {len(body)} data bytes")
+    if subtype not in PERCEPTION_SUBTYPE_NAMES:
+        return subtype, [
+            {"index": i, "raw_hex": body[i * size:(i + 1) * size].hex()}
+            for i in range(count)
+        ]
+    return subtype, [
+        {"index": i, "id": item_id, "x_m": x, "y_m": y, "z_m": z, "metric": metric}
+        for i, (item_id, x, y, z, metric) in enumerate(PERCEPTION_POINT.iter_unpack(body))
+    ]
 
 
 def build_perception_csv(subtype: int, entries: list[dict[str, Any]]) -> str:
@@ -741,11 +681,30 @@ def parse_perception_1e61(payload: bytes, dump_entries: int) -> str:
     return format_perception_1e61(subtype, entries, len(payload), dump_entries)
 
 
-def parse_blackbox_f000(payload: bytes) -> str:
-    trailer = ""
-    if len(payload) >= 4:
-        trailer = f" last_u32_le=0x{struct.unpack_from('<I', payload, len(payload) - 4)[0]:08x}"
-    return f"payload_len={len(payload)}{trailer} note=raw_blackbox_chunk"
+BLACKBOX_HEADER = struct.Struct("<3sHIIH4B")
+BLACKBOX_POINT = np.dtype([
+    ("azimuth_mrad", "<u2"), ("elevation_plus_tau_mrad", "<u2"), ("range_mm", "<u2"),
+    ("metric", "<u2"), ("cfar", "<u2"), ("time_delta_us", "<u2"),
+])
+
+
+def decode_blackbox_00f0(payload: bytes) -> tuple[dict[str, int], np.ndarray]:
+    if len(payload) < BLACKBOX_HEADER.size:
+        raise ValueError("short 0x00F0 header")
+    (tag, frame_id, time_us, sector_time_us, size, index, total,
+     data_sum, header_sum) = BLACKBOX_HEADER.unpack_from(payload)
+    if tag != b"\x03\x10\x07" or not 1 <= index <= total:
+        raise ValueError("invalid 0x00F0 point fragment header")
+    body = memoryview(payload)[BLACKBOX_HEADER.size:]
+    if size != len(body) or size % BLACKBOX_POINT.itemsize:
+        raise ValueError("invalid 0x00F0 point data length")
+    if sum(payload[1:BLACKBOX_HEADER.size - 1]) % 256 != header_sum or sum(body) % 256 != data_sum:
+        raise ValueError("invalid 0x00F0 fragment checksum")
+    points = np.frombuffer(body, dtype=BLACKBOX_POINT)
+    return {
+        "frame_id": frame_id, "time_us": time_us, "sector_time_us": sector_time_us,
+        "fragment": index, "fragments": total, "point_count": len(points),
+    }, points
 
 
 @dataclass
@@ -761,7 +720,7 @@ class AvoidSectorEntry:
 
     @property
     def elevation_deg(self) -> float:
-        return self.elevation_cdeg / 100.0
+        return ((self.elevation_cdeg + 18000) % 36000 - 18000) / 100.0
 
     @property
     def distance_m(self) -> float:
@@ -776,84 +735,84 @@ class AvoidSectorEntry:
 class AvoidanceResult:
     type_ver: tuple[int, int]
     status_flags: int
-    btm_avoid_dis_cm: int
+    pedex_warn_flag: int
     up_avoid_dis_cm: int
+    btm_avoid_dis_cm: int
     sectors: list[AvoidSectorEntry]
     tail: bytes
-    # Decoded from tail: height fusion values (Kalman filter output)
-    height_kalman_cm: int = 0       # tail[1:3] — flt_CACBDB0 * 100, checked against 1.6m gate
-    height_filtered_cm: int = 0     # tail[3:5] — secondary filtered height
-    height_confidence: int = 0      # tail[5:7] — validity/confidence
+    fusion_height_cm: int
+    terrain_slope_cdeg: int
+    height_confidence: int
+    height_valid: bool
+    ramp_and_sync: bool
+    counter: int
 
     @property
     def btm_avoid_m(self) -> float:
-        return self.btm_avoid_dis_cm / 100.0
+        return self.btm_avoid_dis_cm / 100.0 if self.btm_avoid_dis_cm != 10000 else math.nan
 
     @property
     def up_avoid_m(self) -> float:
-        return self.up_avoid_dis_cm / 100.0
+        return self.up_avoid_dis_cm / 100.0 if self.up_avoid_dis_cm != 10000 else math.nan
 
     @property
-    def height_kalman_m(self) -> float:
-        return self.height_kalman_cm / 100.0
+    def height_m(self) -> float:
+        return self.fusion_height_cm / 100.0 if self.height_valid else math.nan
+
+    def height_summary(self) -> str:
+        if not self.height_valid:
+            return "height=n/a"
+        return (f"height={self.height_m:.2f}m slope={self.terrain_slope_cdeg / 100:.2f}° "
+                f"conf={self.height_confidence}")
+
+    def link_summary(self) -> str:
+        return (f"rear_link={self.status_flags >> 1 & 1} bottom_link={self.status_flags >> 3 & 1} "
+                f"ramp_and_sync={int(self.ramp_and_sync)}")
+
+    @property
+    def active_sectors(self) -> list[AvoidSectorEntry]:
+        return [s for s in self.sectors if not s.is_default]
+
+
+def distance_text(meters: float) -> str:
+    return f"{meters:.2f}m" if math.isfinite(meters) else "n/a"
 
 
 def decode_avoidance_result(payload: bytes) -> AvoidanceResult:
     if len(payload) != 116:
         raise ValueError(f"unexpected avoidance payload len: {len(payload)}")
-    type_byte = payload[0]
-    ver_byte = payload[1]
-    status_flags = struct.unpack_from("<H", payload, 2)[0]
-    btm_avoid = struct.unpack_from("<H", payload, 4)[0]
-    up_avoid = struct.unpack_from("<H", payload, 6)[0]
-    sectors: list[AvoidSectorEntry] = []
-    for i in range(16):
-        base = 8 + i * 6
-        entry = payload[base:base + 6]
-        dist_lo = entry[5]
-        dist_hi = entry[0] if i > 0 else 0
-        distance_cm = (dist_hi << 8) | dist_lo
-        if i == 0:
-            distance_cm = struct.unpack_from("<H", entry, 4)[0]
-        else:
-            distance_cm = (entry[0] << 8) | entry[5]
-        azimuth = struct.unpack_from("<H", entry, 1)[0]
-        elevation = struct.unpack_from("<H", entry, 3)[0]
-        sectors.append(AvoidSectorEntry(
-            index=i,
-            azimuth_cdeg=azimuth,
-            elevation_cdeg=elevation,
-            distance_cm=distance_cm,
-        ))
-    tail = payload[104:116]
-    # Tail layout: [0]=counter, [1:3]=height_kalman_cm, [3:5]=height_filtered_cm, [5:7]=height_confidence
-    height_kalman_cm = struct.unpack_from("<H", tail, 1)[0] if len(tail) >= 3 else 0
-    height_filtered_cm = struct.unpack_from("<H", tail, 3)[0] if len(tail) >= 5 else 0
-    height_confidence = struct.unpack_from("<H", tail, 5)[0] if len(tail) >= 7 else 0
+    type_byte, version, flags, warning, up, bottom, count = struct.unpack_from("<4BHHB", payload)
+    if count != 16:
+        raise ValueError(f"unexpected sector count: {count}")
+    sectors = [
+        AvoidSectorEntry(i, *entry)
+        for i, entry in enumerate(struct.iter_unpack("<HHh", payload[9:105]))
+    ]
+    height, slope, confidence, valid = struct.unpack_from("<HhBB", payload, 105)
     return AvoidanceResult(
-        type_ver=(type_byte, ver_byte),
-        status_flags=status_flags,
-        btm_avoid_dis_cm=btm_avoid,
-        up_avoid_dis_cm=up_avoid,
+        type_ver=(type_byte, version),
+        status_flags=flags,
+        pedex_warn_flag=warning,
+        up_avoid_dis_cm=up,
+        btm_avoid_dis_cm=bottom,
         sectors=sectors,
-        tail=tail,
-        height_kalman_cm=height_kalman_cm,
-        height_filtered_cm=height_filtered_cm,
-        height_confidence=height_confidence,
+        tail=payload[105:],
+        fusion_height_cm=height,
+        terrain_slope_cdeg=slope,
+        height_confidence=confidence,
+        height_valid=bool(valid),
+        ramp_and_sync=bool(payload[111] & 1),
+        counter=payload[115],
     )
 
 
-def summarize_avoidance_result(msg_id: int, payload: bytes) -> str:
-    try:
-        ar = decode_avoidance_result(payload)
-    except ValueError as exc:
-        return str(exc)
-    active = [s for s in ar.sectors if not s.is_default]
+def format_avoidance_result(ar: AvoidanceResult) -> str:
+    active = ar.active_sectors
     lines = [
-        f"type={ar.type_ver[0]} ver={ar.type_ver[1]} flags=0x{ar.status_flags:04X} "
-        f"btm={ar.btm_avoid_m:.2f}m up={ar.up_avoid_m:.2f}m "
-        f"height={ar.height_kalman_m:.2f}m(kalman) filt={ar.height_filtered_cm}cm conf={ar.height_confidence} "
-        f"active_sectors={len(active)}/16 tail={ar.tail.hex()}"
+        f"type={ar.type_ver[0]} ver={ar.type_ver[1]} flags=0x{ar.status_flags:02X} "
+        f"{ar.link_summary()} warn=0x{ar.pedex_warn_flag:02X} counter={ar.counter} "
+        f"btm={distance_text(ar.btm_avoid_m)} up={distance_text(ar.up_avoid_m)} "
+        f"{ar.height_summary()} active_sectors={len(active)}/16 tail={ar.tail.hex()}"
     ]
     for s in active:
         lines.append(
@@ -877,70 +836,28 @@ class LivePlotter:
         self.last_redraw = 0.0
         self.arrival_times: deque[float] = deque(maxlen=240)
         self.total_frames: Counter[int] = Counter()
-        self.latest_counts: dict[int, int] = {0: 0, 1: 0, 2: 0}
-        # Cap1 analysis (subtype=0 ground, subtype=1 wire, subtype=2 pcla):
-        #   ground_points — no tracking (all id=0); each frame is independent
-        #     CFAR peaks. 87 stable reflector bins (≥10% hit rate) carry the
-        #     real scene structure, 37% bins are 1-2 hit flicker / multipath.
-        #     → long time-window density heatmap + stable-reflector overlay.
-        #   wire_candidates — ids exist but are NOT per-target tracking. Same
-        #     id often reappears at completely unrelated coordinates (e.g.
-        #     id=7 jumps (-0.7,-3.9)→(+3.3,+1.7), 5 m away). Drawing per-id
-        #     trails manufactures fake trajectories.
-        #     → show last-N-frame snapshot, metric-colored, no per-id lines.
-        #   pcla — id=1..22 is an AZIMUTH SECTOR INDEX (the side array cuts
-        #     its rotation into 22 angular bins, higher id = more forward).
-        #     Each frame lists multiple points per sector = range peaks inside
-        #     that beam. → color by sector id, show latest snapshot only.
-        # 1E61 data-rate reality (measured from cap1 / 241 s run):
-        #   subtype=0 ground_points : ~1.6 Hz
-        #   subtype=1 wire          : ~0.17 Hz (one frame every ~6 s)
-        #   subtype=2 pcla          : ~1.1 Hz
-        # Wire is too slow to aggregate — any time window either leaves
-        # the panel empty (short window) or stacks stale data (long
-        # window). Show only the LATEST wire frame, same as pcla.
-        # Ground_points is fast enough that a short (1-2 s) time window
-        # is useful for the density heatmap (multiple frames accumulate).
+        self.ground_range = min(self.range_m, 15.0)
         self.ground_window_sec = max(0.1, float(config.plot_ground_window_sec))
+        self.show_near = False
+        self.show_overlay = True
+        self.expand_lower = False
+        self.angle_failure_at = -math.inf
+        self.raw_frame: Optional[dict[str, Any]] = None
+        self.near_frames: deque[tuple[float, np.ndarray]] = deque()
         self.ground_frames: deque[dict[str, Any]] = deque()  # pruned by time
         self.wire_frames: deque[dict[str, Any]] = deque(maxlen=1)  # latest only
-        self.pcla_frames: deque[dict[str, Any]] = deque()    # latest pcla only
-        self.pcla_trail_len = 1         # pcla shows just latest frame
-        # wire_window_sec retained for the status-text label only;
-        # the deque is length-bounded, not time-bounded.
+        self.pcla_frames: deque[dict[str, Any]] = deque(maxlen=1)
         self.wire_window_sec = max(0.1, float(config.plot_wire_window_sec))
-        # Visualization mirroring FC avoidance model (see CLAUDE.md
-        # "FC avoidance pipeline"). Two non-conflicting wedge layers are
-        # always drawn on ax_top: narrow saturated wedges for 1E62 (FC
-        # truth) + wide faint wedges for 8-dir bin of our 1E61 points
-        # (what FC would see if it binned our raw perception directly).
-        # Terrain mode only changes per-point color coding.
         self.terrain = (config.plot_terrain or "generic").lower()
-        # Stable reflector extraction (recomputed on redraw from ground_frames)
-        self.stable_threshold_pct = 0.10  # bin hit in ≥10% of frames = stable
-        self.status_history: dict[int, deque[dict[str, float]]] = {
-            0x1E62: deque(),
-            0x1E32: deque(),
-        }
-        self.latest_status: dict[int, dict[str, float]] = {}
+        self.status_history: deque[tuple[float, int, AvoidanceResult]] = deque()
         self.last_seq: Optional[int] = None
-        self.last_payload_len: int = 0
         self.last_update_wall: float = 0.0
-        self.last_nonempty_1e61_wall: float = 0.0
-        self.empty_1e61_streak: int = 0
         self.rti_mode = config.rti_mode
         self.rti_history_len = max(config.rti_history, 10)
         self.rti_buf: Optional[np.ndarray] = None  # shape (rti_history_len, 256), dB values
         self.rti_row_idx = 0
         self.rti_frame_count = 0
         self.rti_fps_times: deque[float] = deque(maxlen=120)
-        # Lazy-created colorbar handle for the zenith panel; kept so that
-        # _plot_zenith_panel doesn't stack a new colorbar on every redraw.
-        self._zenith_cbar = None
-        # Shared z-height colorbar for the side-antenna scope (wire + pcla)
-        self._ax_top_cbar = None
-
-        plt.ion()
         if self.rti_mode:
             self.fig = plt.figure(figsize=(11, 6))
             grid = self.fig.add_gridspec(2, 2, height_ratios=[3.0, 1.0],
@@ -951,33 +868,11 @@ class LivePlotter:
             self.ax_waterfall = self.fig.add_subplot(grid[0, :])
             self.ax_spectrum = self.fig.add_subplot(grid[1, 0])
             self.ax_info = self.fig.add_subplot(grid[1, 1])
-            self.ax_top = None
-            self.ax_side = None
-            self.ax_counts = None
-            self.ax_zenith = None
-            self.ax_height = None
         else:
-            # Compact 2×3 layout sized to sit half-screen alongside
-            # radar_viewer.py (which is itself 13×7.5). Content:
-            #   [ax_top (side-ant XY)][ax_side (side-ant z-cut)][ax_zenith (top-ant)]
-            #   [ax_counts (btm_avoid)][ax_height (kalman)    ][ax_info]
-            # ax_zenith is the dedicated top-antenna panel: ground_points
-            # (1E61 subtype=0) come from the side rotating array's
-            # below-horizon beams — NOT the top 4×4 (see CLAUDE.md for
-            # the full data-source mapping).
-            self.fig = plt.figure(figsize=(13, 7.5))
-            grid = self.fig.add_gridspec(2, 3, height_ratios=[3.0, 1.4],
-                                         hspace=0.35, wspace=0.30,
-                                         left=0.05, right=0.98,
-                                         top=0.93, bottom=0.07)
-            self.ax_top = self.fig.add_subplot(grid[0, 0])
-            self.ax_side = self.fig.add_subplot(grid[0, 1])
-            self.ax_zenith = self.fig.add_subplot(grid[0, 2])
-            self.ax_counts = self.fig.add_subplot(grid[1, 0])
-            self.ax_height = self.fig.add_subplot(grid[1, 1])
-            self.ax_info = self.fig.add_subplot(grid[1, 2])
-            self.ax_waterfall = None
-            self.ax_spectrum = None
+            self.fig = plt.figure(figsize=(14.6, 9.3))
+            self._setup_view()
+            if self.fig.canvas.supports_blit:
+                self.fig.canvas.mpl_connect("draw_event", self._cache_background)
         manager = getattr(self.fig.canvas, "manager", None)
         backend_name = matplotlib.get_backend().lower()
         if backend_name in {
@@ -998,134 +893,210 @@ class LivePlotter:
         if manager is not None and hasattr(manager, "set_window_title"):
             manager.set_window_title("Radar RTI Waterfall" if self.rti_mode else "Radar Live Plot")
 
-        _TERRAIN_CYCLE = ["generic", "ground", "mountain", "fruiter"]
-        plotter_self = self
-        def _on_key(event):
-            if event.key != 't':
-                return
-            idx = _TERRAIN_CYCLE.index(plotter_self.terrain) if plotter_self.terrain in _TERRAIN_CYCLE else -1
-            plotter_self.terrain = _TERRAIN_CYCLE[(idx + 1) % len(_TERRAIN_CYCLE)]
-            if plotter_self.ax_top is not None:
-                plotter_self.ax_top.set_title(plotter_self._ax_top_title(),
-                                              fontsize=8, color="#aaa")
-            plotter_self._ax_top_cbar_dirty = True
-            plotter_self.fig.canvas.draw_idle()
-        self.fig.canvas.mpl_connect('key_press_event', _on_key)
-        self._ax_top_cbar_dirty = False
+        self.fig.canvas.mpl_connect("key_press_event", self._on_key)
+        self.fig.show()
+        self._redraw(force=True)
 
+    def _setup_view(self) -> None:
+        from matplotlib.colors import LinearSegmentedColormap, Normalize
+        from matplotlib.patches import Wedge
+        from matplotlib.ticker import AutoMinorLocator, MaxNLocator
+
+        self.fig.clear()
+        self.raw_range = 2.0 if self.show_near else self.range_m
+        top = self.fig.add_gridspec(1, 3, left=0.035, right=0.965, bottom=0.505, top=0.886, wspace=0.15)
+        self.ax_raw, self.ax_candidates, self.ax_tracks = top.subplots()
+        counts, notes, stats = [], [], []
+        for ax, radius, title, color in (
+            (self.ax_raw, self.raw_range, "Raw returns", "#2573b1"),
+            (self.ax_candidates, self.range_m, "Candidates + Wire" if self.show_overlay else "Candidates", "#008473"),
+            (self.ax_tracks, self.range_m, "Wire tracks", "#a34c18"),
+        ):
+            ax.set(xlim=(radius, -radius), ylim=(-radius, radius), aspect="equal")
+            for axis in (ax.xaxis, ax.yaxis):
+                axis.set_major_locator(MaxNLocator(nbins=8, steps=[1, 2, 5, 10], symmetric=True))
+                axis.set_minor_locator(AutoMinorLocator(2))
+            ax.grid(True, which="minor", color="#edf2f6", linewidth=0.55)
+            ax.axhline(0, color="#abc2d4", lw=0.8)
+            ax.axvline(0, color="#abc2d4", lw=0.8)
+            ax.plot(0, 0, "^", color="#16324a", markersize=6)
+            bounds = ax.get_position(original=True)
+            ax.text(bounds.x0, 0.963, title, transform=self.fig.transFigure, fontsize=12,
+                    weight="bold", color="#16324a", va="center")
+            counts.append(ax.text(bounds.x1, 0.963, "", transform=self.fig.transFigure, ha="right",
+                                  va="center", color=color, fontsize=11))
+            notes.append(ax.text(bounds.x0, 0.927, "", transform=self.fig.transFigure, va="center",
+                                 color="#526d80", fontsize=9))
+            stats.append(ax.text(bounds.x0 + bounds.width / 2, 0.452, "", transform=self.fig.transFigure,
+                                 ha="center", va="center", fontsize=9, color="#36546b", linespacing=1.25))
+            for r in (radius / 2, radius):
+                ax.add_patch(self.plt.Circle((0, 0), r, fill=False, color="#adc4d4", lw=0.9))
+            ax.text(0.98, 0.02, f"R < {radius:g} m", transform=ax.transAxes,
+                    ha="right", va="bottom", color="#526d80", fontsize=8)
+
+        self.raw_count, self.candidate_count, self.track_count = counts
+        self.raw_note, self.candidate_note, self.track_note = notes
+        self.raw_stats, self.candidate_stats, self.track_stats = stats
+        self.near_note = self.ax_raw.text(self.ax_raw.get_position(original=True).x1, 0.927, "",
+                                          transform=self.fig.transFigure, ha="right", va="center",
+                                          color="#b84c00", fontsize=9)
+        status_y = 0.951 if self.expand_lower else 0.402
+        self.sync_note = self.fig.text(0.035, status_y, "", va="center", fontsize=9, weight="bold")
+        self.report_note = self.fig.text(0.5, status_y, "", ha="center", va="center", fontsize=9, color="#16324a")
+        self.fig.text(0.965, status_y, "▲ Forward   ·   +y left   ·   metres",
+                      ha="right", va="center", fontsize=9, color="#526d80")
+        self.raw_dots = self.ax_raw.scatter([], [], s=17, color="#2573b1", alpha=0.78, lw=0)
+        self.near_dots = self.ax_raw.scatter([], [], s=32, color="#ce5600", lw=0, zorder=3)
+        self.candidate_dots = self.ax_candidates.scatter([], [], lw=0, alpha=0.9)
+        self.overlay_tracks = self.ax_candidates.scatter([], [], facecolors="none", edgecolors="#142f49",
+                                                        lw=1.2, zorder=3, visible=self.show_overlay)
+        self.track_dots = self.ax_tracks.scatter([], [], facecolors="none", lw=1.5, zorder=3)
+        self.sectors = []
+        for i in range(16):
+            start = 90 + 22.5 * i
+            wedge = Wedge((0, 0), 0, start, start + 22.5, alpha=0.28, lw=0, zorder=0.5)
+            self.sectors.append(self.ax_tracks.add_patch(wedge))
+
+        lower = self.fig.add_gridspec(1, 5, left=0.035, right=0.965, bottom=0.104, top=0.339,
+                                      width_ratios=(1, 1.17, 1.9, 1.24, 1.32), wspace=0.24)
+        panels = lower.subplots()
+        self.ax_near, self.ax_range, self.ax_side, self.ax_ground, self.ax_height = panels
+        if self.expand_lower:
+            for ax in self.fig.axes:
+                ax.set_visible(ax in (self.ax_side, self.ax_ground))
+            self.ax_side.set_position([0.048, 0.159, 0.455, 0.70])
+            self.ax_ground.set_position([0.545, 0.159, 0.43, 0.70])
+        titles = ("Near · 0.5 s", "Near range (m)", "Side view · z (m)", f"Ground · {self.ground_window_sec:g} s", "")
+        for ax, title in zip(panels, titles):
+            ax.set_title(title, loc="left", fontsize=10, color="#16324a", weight="bold", pad=5)
+        for ax in self.fig.axes:
+            ax.tick_params(which="both", labelsize=8, length=0, colors="#526d80")
+            ax.spines[:].set_visible(False)
+            ax.grid(True, color="#e2eaf0", linewidth=0.7)
+            ax.set_axisbelow(True)
+        for ax, radius in ((self.ax_near, 2), (self.ax_ground, self.ground_range)):
+            ax.set(xlim=(radius, -radius), ylim=(-radius, radius), aspect="equal")
+            ax.set_xticks([radius, 0, -radius])
+            ax.set_yticks([-radius, 0, radius])
+            ax.plot(0, 0, "^", color="#16324a", markersize=5)
+        self.near_history = self.ax_near.scatter([], [], s=16, color="#ce5600", lw=0)
+        self.ax_range.set(xlim=(-self.history_sec, 0), ylim=(0, 2))
+        self.range_history = self.ax_range.scatter([], [], s=6, color="#ce5600", alpha=0.65, lw=0)
+
+        self.ax_side.set(xlim=(-0.025 * self.range_m, self.range_m), ylim=(-5, 5))
+        self.ax_side.axhline(0, color="#b4c6d2", lw=0.8)
+        self.side_ground = self.ax_side.scatter([], [], color="#94a3b8", s=10, lw=0)
+        self.side_candidates = self.ax_side.scatter([], [], lw=0, alpha=0.8)
+        self.side_tracks = self.ax_side.scatter([], [], facecolors="none", lw=1.4, zorder=3)
+
+        rng = self.ground_range
+        self.density = self.ax_ground.imshow(np.zeros((48, 48)), origin="lower", cmap="Blues",
+                                             extent=(-rng, rng, -rng, rng), interpolation="nearest")
+        self.stable_dots = self.ax_ground.scatter([], [], facecolors="none", edgecolors="#00a0aa", s=52)
+        self.ax_height.set_xlim(-self.history_sec, 0)
+        self.ax_height.yaxis.set_major_locator(MaxNLocator(nbins=5))
+        self.vertical_lines = [
+            self.ax_height.plot([], [], ".-", color=color, ms=3, lw=1.2, label=label)[0]
+            for label, color in (("Up", "#2573b1"), ("Down", "#bf4a53"), ("Height", "#008473"))
+        ]
+        self.ax_height.legend(loc="lower center", bbox_to_anchor=(0.5, 1), ncol=3, fontsize=8,
+                              handlelength=1, columnspacing=0.7, borderaxespad=0, frameon=False)
+        for ax in (self.ax_range, self.ax_height):
+            ax.set_xlabel("Time (s)", fontsize=8, color="#526d80")
+        self.ax_side.set_xlabel("Horizontal range (m)", fontsize=8, color="#526d80")
+
+        controls = "[v] Return to all plots" if self.expand_lower else "[n] Near    [w] Wire overlay    [v] Side + ground"
+        self.fig.text(0.035, 0.018, f"{controls}    [t] {self.terrain}", color="#526d80", fontsize=9)
+        self.fig.text(0.965, 0.018, "Large dots ≥ 90% of cluster peak   ·   Rings by log strength",
+                      color="#526d80", fontsize=9, ha="right")
+        if self.terrain in ("generic", "mountain"):
+            cmap = LinearSegmentedColormap.from_list("height", [(0, "#2054ca"), (0.4, "#008477"), (1, "#c54426")])
+            self.height_scale = self.plt.cm.ScalarMappable(norm=Normalize(-2, 3), cmap=cmap)
+            scale = self.fig.add_axes([0.433, 0.034, 0.134, 0.009])
+            self.fig.colorbar(self.height_scale, cax=scale, orientation="horizontal", ticks=[-2, 0, 3])
+            scale.tick_params(length=0, labelsize=8, pad=2)
+            self.fig.text(0.42, 0.02, "z (m)", ha="right", fontsize=9, color="#526d80")
+        else:
+            self.fig.text(0.45, 0.018, f"Terrain · {self.terrain}", ha="center", fontsize=9, color="#526d80")
+
+        self._background = None
+        self._dynamic = (
+            *counts, *notes, *stats, self.near_note, self.report_note, self.sync_note, *self.sectors,
+            self.raw_dots, self.near_dots, self.candidate_dots, self.overlay_tracks, self.track_dots,
+            self.near_history, self.range_history, self.side_ground, self.side_candidates, self.side_tracks,
+            self.density, *self.ax_ground.lines, self.stable_dots, self.ax_height.yaxis, *self.vertical_lines,
+        )
+        for artist in self._dynamic:
+            artist.set_animated(self.fig.canvas.supports_blit)
+
+    def _cache_background(self, event) -> None:
+        if event.canvas.is_saving():
+            self._background = None
+            return
+        self._background = event.canvas.copy_from_bbox(self.fig.bbox)
+        self._draw_live_artists()
+
+    def _draw_live_artists(self) -> None:
+        for artist in self._dynamic:
+            if artist.axes is None or artist.axes.get_visible():
+                self.fig.draw_artist(artist)
+
+    def _on_key(self, event) -> None:
+        if self.rti_mode:
+            return
+        if event.key == "n":
+            self.show_near = not self.show_near
+        elif event.key == "w":
+            self.show_overlay = not self.show_overlay
+        elif event.key == "v":
+            self.expand_lower = not self.expand_lower
+        elif event.key == "t":
+            modes = ("generic", "ground", "mountain", "fruiter")
+            self.terrain = modes[(modes.index(self.terrain) + 1) % len(modes)]
+        else:
+            return
+        self._setup_view()
         self._redraw(force=True)
 
     def is_alive(self) -> bool:
         return self.plt.fignum_exists(self.fig.number)
 
     def poll(self) -> None:
-        if not self.is_alive():
-            return
-        if time.monotonic() - self.last_redraw >= self.refresh_interval:
-            self._redraw(force=False)
-        # Avoid plt.pause(): it internally calls show(block=False) which
-        # raises the window to the front on each frame (TkAgg/QtAgg),
-        # stealing focus and hiding terminal/other windows. Driving
-        # events via canvas.flush_events + start_event_loop keeps the
-        # window at its current z-order.
-        canvas = self.fig.canvas
-        try:
-            canvas.flush_events()
-            canvas.start_event_loop(0.001)
-        except Exception:
-            time.sleep(0.001)
+        self._redraw(force=False)
+        self.fig.canvas.start_event_loop(0.01)
 
-    def update_perception(self, seq: int, subtype: int, entries: list[dict[str, Any]], payload_len: int) -> None:
-        now = time.monotonic()
+    def update_perception(self, now: float, seq: int, subtype: int,
+                          entries: list[dict[str, Any]], time_us: int, sync_flags: int = 0) -> None:
         self.arrival_times.append(now)
+        self.angle_failure_at = now if sync_flags & 0x08 else -math.inf
         self.total_frames[subtype] += 1
-        self.latest_counts[subtype] = len(entries)
         self.last_seq = seq
-        self.last_payload_len = payload_len
         self.last_update_wall = time.time()
-        if entries:
-            self.last_nonempty_1e61_wall = self.last_update_wall
-            self.empty_1e61_streak = 0
-        else:
-            self.empty_1e61_streak += 1
         if subtype == 0:
-            # Ground snapshot — keep for the full time window (default 30 s)
-            # so stable reflectors accumulate; prune older frames by time.
+            ground = [(e["x_m"], e["y_m"], e["z_m"]) for e in entries if -10 <= e["z_m"] <= 1]
+            r = self.ground_range
             self.ground_frames.append({
-                "t": now, "seq": seq,
-                "points": [
-                    (e["x_m"], e["y_m"], e["z_m"], e.get("metric", 0))
-                    for e in entries
-                    if -10.0 <= e["z_m"] <= 1.0  # drop multipath outliers early
-                ],
+                "t": now, "total": len(entries), "points": ground,
+                "xy": [(x, y) for x, y, _ in ground if -r <= x < r and -r <= y < r],
             })
-            ground_cutoff = now - self.ground_window_sec
-            while self.ground_frames and self.ground_frames[0]["t"] < ground_cutoff:
-                self.ground_frames.popleft()
-        elif subtype == 1:
-            # Wire candidates — latest frame only (deque has maxlen=1).
-            # 1E61 subtype=1 is emitted at ~0.17 Hz so any time window
-            # either empties the panel or locks stale data in place.
-            # Carry metric so the plot can size/color by signal strength.
-            self.wire_frames.append({
-                "t": now, "seq": seq,
+        elif subtype in (1, 2):
+            frames = self.wire_frames if subtype == 1 else self.pcla_frames
+            frames.append({
+                "t": now, "seq": seq, "time_us": time_us,
                 "points": [
                     (e["x_m"], e["y_m"], e["z_m"], e["metric"], e["id"])
                     for e in entries
                 ],
             })
-        elif subtype == 2:
-            # pcla — latest snapshot only. id is azimuth sector index, not
-            # class; plot will color-cycle per sector to make the scan
-            # pattern visible.
-            self.pcla_frames.append({
-                "t": now, "seq": seq,
-                "points": [
-                    (e["x_m"], e["y_m"], e["z_m"], e.get("metric", 0), e.get("id", 0))
-                    for e in entries
-                ],
-            })
-            while len(self.pcla_frames) > self.pcla_trail_len:
-                self.pcla_frames.popleft()
-        self._redraw(force=False)
 
-    def update_v1_status(self, msg_id: int, seq: int, payload: bytes) -> None:
-        if msg_id not in self.status_history:
-            return
-        try:
-            ar = decode_avoidance_result(payload)
-        except ValueError:
-            return
-        now = time.monotonic()
-        active_count = sum(1 for s in ar.sectors if not s.is_default)
-        active_sector_items = [
-            {
-                "index": float(s.index),
-                "azimuth_deg": s.azimuth_deg,
-                "elevation_deg": s.elevation_deg,
-                "distance_m": s.distance_m,
-            }
-            for s in ar.sectors
-            if not s.is_default
-        ]
-        item = {
-            "t": now,
-            "seq": float(seq),
-            "btm_m": ar.btm_avoid_m,
-            "up_m": ar.up_avoid_m,
-            "active_sectors": float(active_count),
-            "height_m": ar.height_kalman_m,
-            "height_filt_cm": ar.height_filtered_cm,
-            "height_conf": ar.height_confidence,
-            "sector_items": active_sector_items,
-            "status_flags": float(ar.status_flags),
-        }
-        self.status_history[msg_id].append(item)
-        self.latest_status[msg_id] = item
-        self._prune_status_history(now)
-        self._redraw(force=False)
+    def update_raw(self, now: float, meta: dict[str, int], points: np.ndarray) -> None:
+        self.raw_frame = {**meta, "t": now, "points": points}
+        self.near_frames.append((now, points[points["range_mm"] < 2000]))
 
-    def update_rti(self, magnitudes: np.ndarray) -> None:
+    def update_v1_status(self, now: float, msg_id: int, result: AvoidanceResult) -> None:
+        self.status_history.append((now, msg_id, result))
+
+    def update_rti(self, now: float, magnitudes: np.ndarray) -> None:
         """Add a new 256-bin magnitude spectrum row to the RTI waterfall."""
         if self.rti_buf is None:
             self.rti_buf = np.full((self.rti_history_len, len(magnitudes)), -60.0, dtype=np.float64)
@@ -1136,7 +1107,7 @@ class LivePlotter:
         self.rti_buf[self.rti_row_idx % self.rti_history_len, :row_len] = db[:row_len]
         self.rti_row_idx += 1
         self.rti_frame_count += 1
-        self.rti_fps_times.append(time.monotonic())
+        self.rti_fps_times.append(now)
         self.last_update_wall = time.time()
 
     def _rti_fps(self) -> float:
@@ -1145,10 +1116,15 @@ class LivePlotter:
         span = self.rti_fps_times[-1] - self.rti_fps_times[0]
         return (len(self.rti_fps_times) - 1) / span if span > 0 else 0.0
 
-    def _prune_status_history(self, now: Optional[float] = None) -> None:
-        cutoff = (time.monotonic() if now is None else now) - self.history_sec
-        for queue in self.status_history.values():
-            while queue and queue[0]["t"] < cutoff:
+    def _prune_history(self, now: float) -> None:
+        for subtype, frames in enumerate((self.ground_frames, self.wire_frames, self.pcla_frames)):
+            window = self.ground_window_sec if subtype == 0 else self.wire_window_sec
+            while frames and frames[0]["t"] < now - window:
+                frames.popleft()
+        while self.arrival_times and self.arrival_times[0] < now - self.history_sec:
+            self.arrival_times.popleft()
+        for queue in (self.status_history, self.near_frames):
+            while queue and queue[0][0] < now - self.history_sec:
                 queue.popleft()
 
     def _frame_rate(self) -> float:
@@ -1158,95 +1134,6 @@ class LivePlotter:
         if span <= 0.0:
             return 0.0
         return (len(self.arrival_times) - 1) / span
-
-    def _wire_nearest_distance(self) -> Optional[float]:
-        """Shortest distance from drone to any wire candidate in the
-        current display window."""
-        best: Optional[float] = None
-        for frame in self.wire_frames:
-            for x, y, z, _metric, _id in frame["points"]:
-                d = (x * x + y * y + z * z) ** 0.5
-                if best is None or d < best:
-                    best = d
-        return best
-
-    def _pcla_min_metric(self) -> Optional[int]:
-        if not self.pcla_frames:
-            return None
-        latest = self.pcla_frames[-1]["points"]
-        if not latest:
-            return None
-        return min(int(p[3]) for p in latest)
-
-    def _pcla_sector_ids(self) -> list[int]:
-        """Distinct pcla sector ids (1..22) present in the latest frame."""
-        if not self.pcla_frames:
-            return []
-        return sorted({int(p[4]) for p in self.pcla_frames[-1]["points"]})
-
-    def _wire_z_range_line(self) -> str:
-        """z-range summary line for the info panel — gives numeric context
-        for the color encoding on ax_top."""
-        zs: list[float] = []
-        for frame in self.wire_frames:
-            for _x, _y, z, _m, _id in frame["points"]:
-                zs.append(z)
-        if not zs:
-            return "wire z range: n/a"
-        return (f"wire z range: [{min(zs):+.2f}..{max(zs):+.2f}] m "
-                f"(med {float(np.median(zs)):+.2f})")
-
-    def _pcla_z_range_line(self) -> str:
-        if not self.pcla_frames or not self.pcla_frames[-1]["points"]:
-            return "pcla z range: n/a"
-        zs = [p[2] for p in self.pcla_frames[-1]["points"]]
-        return (f"pcla z range: [{min(zs):+.2f}..{max(zs):+.2f}] m "
-                f"(med {float(np.median(zs)):+.2f})")
-
-    def _ground_point_count(self) -> int:
-        if not self.ground_frames:
-            return 0
-        return len(self.ground_frames[-1]["points"])
-
-    def _extract_stable_reflectors(self, bin_size: float = 0.5
-                                   ) -> list[tuple[float, float, float]]:
-        """Compute the cap1-style stable reflector list from the current
-        ground_frames time window: bins hit in ≥stable_threshold_pct frames.
-        Returns list of (x_center, y_center, hit_fraction)."""
-        if not self.ground_frames:
-            return []
-        bin_frame_hits: dict[tuple[int, int], set[int]] = {}
-        for i, frame in enumerate(self.ground_frames):
-            seen_this_frame: set[tuple[int, int]] = set()
-            for x, y, _z, _m in frame["points"]:
-                bx, by = int(x / bin_size), int(y / bin_size)
-                seen_this_frame.add((bx, by))
-            for key in seen_this_frame:
-                bin_frame_hits.setdefault(key, set()).add(i)
-        n_frames = len(self.ground_frames)
-        threshold = max(2, int(n_frames * self.stable_threshold_pct))
-        stable = []
-        for (bx, by), frames_hit in bin_frame_hits.items():
-            if len(frames_hit) >= threshold:
-                stable.append(
-                    (bx * bin_size + bin_size / 2,
-                     by * bin_size + bin_size / 2,
-                     len(frames_hit) / n_frames)
-                )
-        stable.sort(key=lambda r: -r[2])
-        return stable
-
-    def _ax_top_title(self) -> str:
-        """Title string for ax_top that names the active point-coloring
-        mode so screenshots are self-documenting. Wedge overlays
-        (1E62 narrow + 8-dir faint) are always on, no need to announce."""
-        color_mode = {
-            "generic":  "color=z height (coolwarm)",
-            "ground":   "color=ground-terrain threat (z>-0.3m = red)",
-            "mountain": "color=z height (mountain mode, FC uses slope; same cmap)",
-            "fruiter":  "color=fruiter threat (canopy green, above red)",
-        }.get(self.terrain, f"color=z ({self.terrain})")
-        return f"Side Scope — Wire+PCLA — {color_mode}"
 
     def _urgency_color(self, dist_m: float) -> str:
         """Map obstacle distance → urgency-ramp color (FC mental model:
@@ -1282,297 +1169,217 @@ class LivePlotter:
         # 'mountain' and 'generic' → caller uses coolwarm cmap
         return None
 
-    def _apply_terrain_colors(self, zs: Any, base_kwargs: dict[str, Any]
-                              ) -> dict[str, Any]:
-        """If terrain mode uses categorical coloring, replace cmap/vmin/vmax
-        kwargs with explicit per-point colors. No-op for 'generic'/'mountain'."""
+    def _point_colors(self, heights: list[float]) -> Any:
         if self.terrain in ("generic", "mountain"):
-            return base_kwargs
-        colors = [self._terrain_point_color(float(z)) for z in zs]
-        base_kwargs["c"] = colors
-        for k in ("cmap", "vmin", "vmax"):
-            base_kwargs.pop(k, None)
-        return base_kwargs
+            return self.height_scale.to_rgba(heights)
+        return [self._terrain_point_color(z) for z in heights]
 
-    def _plot_sector_overlay(self, ax: Any) -> bool:
-        """Two-layer avoidance-visualisation overlay on ax_top:
+    @staticmethod
+    def _view_stats(points: list) -> str:
+        if not points:
+            return "View  z  —\nView strength —"
+        z, power = zip(*(p[2:4] for p in points))
+        return (f"View  z  {min(z):+.2f} to {max(z):+.2f} m   ·   med {np.median(z):+.2f}\n"
+                f"View strength {min(power)}–{max(power)}")
 
-          * Background (zorder=0.1, faint): 8 wide wedges from our own
-            1E61 points binned into LMAP_DIRECTION_* compass bins — "what
-            FC would see if it consumed our raw perception directly".
-          * Foreground (zorder=0.5, saturated): 16 narrow wedges from the
-            latest 1E62 frame — FC's actual computed avoidance output.
-
-        The two layers don't conflict: narrow-opaque over wide-faint makes
-        divergences between FC's aggregated view and our raw points
-        visually obvious (e.g. faint red behind a saturated-green sector
-        = FC is filtering out something we still see).
-
-        1E32 is dropped from overlay (same body as 1E62, just a duplicate
-        destined for the altimeter — double-rendering adds no information).
-        """
-        try:
-            from matplotlib.patches import Wedge
-        except Exception:
-            return False
-
-        plotted = False
-
-        # Background: 8-direction bin of our 1E61 points
-        plotted = self._plot_8dir_wedges(ax, Wedge) or plotted
-
-        # Foreground: 1E62 16-sector filled wedges (FC truth)
-        latest = self.latest_status.get(0x1E62)
-        if latest is not None:
-            for sector in latest.get("sector_items", []):
-                az = float(sector["azimuth_deg"])
-                full = float(sector["distance_m"])
-                draw_r = min(full, self.range_m)
-                if draw_r <= 0.0:
-                    continue
-                # matplotlib Wedge: θ=0 is +screen_x, CCW. Our PPI has
-                # screen_x = body y_m (right), screen_y = body x_m
-                # (forward). Body az=0 → forward → screen +y → θ=90.
-                theta = 90.0 - az
-                halfw = 11.25  # 360° / 16 sectors / 2
-                c = self._urgency_color(full)
-                w = Wedge((0.0, 0.0), draw_r,
-                          theta - halfw, theta + halfw,
-                          facecolor=c, alpha=0.35,
-                          edgecolor=c, linewidth=0.6, zorder=0.5)
-                ax.add_patch(w)
-                # Capped-out reading (> display range): mark rim with 'x'.
-                if full > self.range_m:
-                    theta_r = math.radians(az)
-                    x_m = self.range_m * math.cos(theta_r)
-                    y_m = self.range_m * math.sin(theta_r)
-                    ax.scatter([y_m], [x_m], c="#bbbbbb",
-                               marker="x", s=20, alpha=0.7, zorder=1)
-                plotted = True
-
-        return plotted
-
-    def _collect_body_frame_points(self
-                                   ) -> tuple[list[float], list[float]]:
-        """Return (xs, ys) body-frame coords of every recent 1E61 point
-        (wire last-N + pcla latest + ground latest). Used by the 8-dir
-        binning overlay."""
-        xs: list[float] = []
-        ys: list[float] = []
-        for frame in self.wire_frames:
-            for x, y, *_ in frame["points"]:
-                xs.append(float(x)); ys.append(float(y))
-        if self.pcla_frames and self.pcla_frames[-1]["points"]:
-            for p in self.pcla_frames[-1]["points"]:
-                xs.append(float(p[0])); ys.append(float(p[1]))
-        if self.ground_frames and self.ground_frames[-1]["points"]:
-            for p in self.ground_frames[-1]["points"]:
-                xs.append(float(p[0])); ys.append(float(p[1]))
-        return xs, ys
-
-    def _plot_8dir_wedges(self, ax: Any, Wedge) -> bool:
-        """Bin our 1E61 points into 8 LMAP_DIRECTION_* compass wedges
-        (front / front-right / right / back-right / back / back-left /
-        left / front-left), and shade each by nearest-point distance.
-
-        This is the "how FC would see OUR points" overlay — it doesn't
-        replace the 1E62 FC-truth wedges but gives a side-by-side on the
-        same axes for validation / divergence spotting.
-        """
-        xs, ys = self._collect_body_frame_points()
-        if not xs:
-            return False
-        x_arr = np.array(xs, dtype=np.float64)
-        y_arr = np.array(ys, dtype=np.float64)
-        dist = np.sqrt(x_arr * x_arr + y_arr * y_arr)
-        # Body azimuth: forward=+x, right=+y → az = atan2(y, x) in (-180, 180].
-        az_deg = np.degrees(np.arctan2(y_arr, x_arr))
-        # Eight compass centers matching dji_perception's LMAP_DIRECTION_*:
-        # FRONT, F-RIGHT, RIGHT, B-RIGHT, BACK, B-LEFT, LEFT, F-LEFT.
-        centers = (0.0, 45.0, 90.0, 135.0, 180.0, -135.0, -90.0, -45.0)
-        halfw = 22.5
-        drawn = False
-        for center in centers:
-            diff = ((az_deg - center + 180.0) % 360.0) - 180.0
-            mask = np.abs(diff) < halfw
-            if not np.any(mask):
-                continue
-            nearest = float(np.min(dist[mask]))
-            theta = 90.0 - center
-            c = self._urgency_color(nearest)
-            w = Wedge((0.0, 0.0), min(nearest, self.range_m),
-                      theta - halfw, theta + halfw,
-                      facecolor=c, alpha=0.10,
-                      edgecolor="none", zorder=0.1)
-            ax.add_patch(w)
-            drawn = True
-        return drawn
-
-    def _plot_zenith_panel(self, now: float) -> None:
-        """Omni ground-return density map.
-
-        Data source semantics (verified against cap1 recording):
-          - `ground_points` (1E61 subtype=0) comes from the SIDE 12×6
-            rotating array — specifically its below-horizon elevation
-            beams accumulated into an omni (360°) snapshot per frame.
-            NOT the top 4×4 array, which doesn't surface on the UDP
-            perception channel.
-          - Every point has id=0 (no per-target tracking), every z < 0
-            (below aircraft), so the "trail" picture is meaningless —
-            a static scene still produces a different random set of
-            CFAR peak positions each frame. Drawing individual dots
-            creates the "flickering confetti" effect the user saw.
-
-        Correct rendering: time-decayed 2D density heatmap over (x, y).
-        Stable reflectors accumulate; flicker outliers stay sparse.
-        Z < -10 m points are dropped as CFAR multipath/image artefacts
-        (real ground at 1-2 m AGL gives z near 0).
-        """
-        ax = self.ax_zenith
-        rng = min(self.range_m, 15.0)
-        ax.set_title("Omni Ground (side 12×6 rotating array, density)")
-        # Forward-up PPI: screen y = x_m (forward), screen x = y_m (right)
-        ax.set_xlabel("y (m, right →)")
-        ax.set_ylabel("x (m, ↑ forward)")
-        ax.set_xlim(-rng, rng)
-        ax.set_ylim(-rng, rng)
-        ax.set_aspect("equal", adjustable="box")
-        # Range rings 3/5/10 m
-        theta = np.linspace(0.0, 2.0 * math.pi, 120)
-        for radius in (3.0, 5.0, 10.0):
-            if radius > rng:
-                continue
-            ax.plot(
-                radius * np.cos(theta), radius * np.sin(theta),
-                color="white", linewidth=0.6, alpha=0.7, linestyle=":",
-            )
-        ax.plot([0.0], [0.0], marker="^", color="white",
-                markersize=9, markeredgecolor="black", label="drone")
-
-        # Build density grid from the full time window (default 30 s).
-        # Outlier filtering already applied at update_perception.
-        N_BINS = 48
-        edges = np.linspace(-rng, rng, N_BINS + 1)
-        grid = np.zeros((N_BINS, N_BINS), dtype=np.float64)
-        n_frames = 0
-        latest_seq = 0
-        latest_n_pts = 0
-        if self.ground_frames:
-            n_frames = len(self.ground_frames)
-            latest_t = self.ground_frames[-1]["t"]
-            latest_seq = self.ground_frames[-1]["seq"]
-            latest_n_pts = len(self.ground_frames[-1]["points"])
-            for frame in self.ground_frames:
-                if not frame["points"]:
-                    continue
-                # Age-weight: newest ~ 1.0, oldest at window edge ~ 0.3
-                age = latest_t - frame["t"]
-                weight = max(0.3, 1.0 - age / max(self.ground_window_sec, 0.1))
-                xs = [p[0] for p in frame["points"]
-                      if abs(p[0]) <= rng and abs(p[1]) <= rng]
-                ys = [p[1] for p in frame["points"]
-                      if abs(p[0]) <= rng and abs(p[1]) <= rng]
-                if xs:
-                    h, _, _ = np.histogram2d(xs, ys, bins=(edges, edges))
-                    grid += h * weight
-        if grid.max() > 0:
-            # histogram2d(xs, ys) returns H[x_bin, y_bin].
-            # imshow rows → vertical axis, cols → horizontal axis.
-            # We want forward(x) vertical, right(y) horizontal, so
-            # use H as-is (rows=x, cols=y) — NO transpose.
-            display = np.log1p(grid)
-            ax.imshow(
-                display, origin="lower",
-                extent=[-rng, rng, -rng, rng],
-                cmap="magma", aspect="equal",
-                vmin=0, vmax=max(display.max(), 0.5),
-                interpolation="nearest",
-            )
-            ax.legend(loc="upper right", fontsize=7, facecolor="white",
-                      framealpha=0.7)
-            # Overlay stable reflectors (bin hit in ≥10% of window frames).
-            # These are the real physical reflectors in the scene.
-            stable = self._extract_stable_reflectors(bin_size=0.5)
-            for cx, cy, frac in stable[:20]:
-                if abs(cx) > rng or abs(cy) > rng:
-                    continue
-                # (cx, cy) = (x_m, y_m). Plot as (y_m, x_m) → forward-up.
-                ax.plot([cy], [cx], marker="o", color="#00ffff",
-                        markerfacecolor="none", markersize=11,
-                        markeredgewidth=1.3, zorder=5)
-            ax.text(
-                0.02, 0.98,
-                f"window={self.ground_window_sec:.0f}s  frames={n_frames}\n"
-                f"latest seq={latest_seq} n={latest_n_pts}\n"
-                f"stable reflectors={len(stable)} "
-                f"(cyan ○ ≥{int(self.stable_threshold_pct*100)}% hit)",
-                transform=ax.transAxes, fontsize=7.5, va="top",
-                family="monospace", color="white",
-                bbox=dict(boxstyle="round", facecolor="black", alpha=0.5),
-            )
+    def _plot_candidates(self, pcla: Optional[dict]) -> None:
+        points = pcla["points"] if pcla else []
+        peaks = {}
+        for _, _, _, power, cluster in points:
+            peaks[cluster] = max(peaks.get(cluster, 0), power)
+        visible = [p for p in points if math.hypot(*p[:3]) < self.range_m]
+        strong = [power >= 0.9 * peaks[cluster] for _, _, _, power, cluster in visible]
+        colors = self._point_colors([p[2] for p in visible])
+        sizes = np.where(strong, 33, 8)
+        self.candidate_dots.set_offsets([(p[1], p[0]) for p in visible] or np.empty((0, 2)))
+        self.candidate_dots.set_sizes(sizes)
+        self.candidate_dots.set_facecolors(colors)
+        self.side_candidates.set_offsets([(math.hypot(*p[:2]), p[2]) for p in visible] or np.empty((0, 2)))
+        self.side_candidates.set_sizes(sizes * 0.6)
+        self.side_candidates.set_facecolors(colors)
+        if pcla:
+            count = "1 candidate" if len(visible) == 1 else f"{len(visible)} candidates"
+            clusters = len({p[4] for p in visible})
+            note = f"PCLA · View {clusters}/{len(peaks)} clusters · {sum(strong)} strong"
+            self.candidate_stats.set_text(f"{self._view_stats(visible)} · {len(points)} in packet")
         else:
-            ax.text(
-                0.5, 0.5,
-                "No 1E61 subtype=0 ground_points yet\n"
-                "(side 12×6 array omni snapshot\n"
-                "→ ground_plane_fit → height_fusion)",
-                ha="center", va="center", transform=ax.transAxes,
-                fontsize=8, color="gray",
-            )
+            count = "No update" if self.total_frames[2] else "Waiting"
+            note = "PCLA"
+            self.candidate_stats.set_text("")
+        self.candidate_count.set_text(count)
+        self.candidate_note.set_text(note)
 
-    def _plot_height_timeseries(self, now: float) -> None:
-        ax = self.ax_height
-        ax.set_title("Ground-Plane Height Fusion (1E62 tail)")
-        ax.set_xlabel("seconds from now")
-        ax.set_ylabel("height (m)")
-        ax.grid(True, alpha=0.3)
-        ax.set_ylim(-0.5, 30.0)
-        history = self.status_history.get(0x1E62) or deque()
-        if history:
-            xs = [item["t"] - now for item in history]
-            kalman = [item["height_m"] for item in history]
-            filtered = [item["height_filt_cm"] / 100.0 for item in history]
-            conf = [item["height_conf"] for item in history]
-            ax.plot(xs, kalman, marker="o", markersize=3, linewidth=1.2,
-                    color="#2a9d8f", label="kalman")
-            ax.plot(xs, filtered, marker=".", markersize=2, linewidth=0.8,
-                    color="#e76f51", label="filtered", alpha=0.7)
-            ax.legend(loc="upper right", fontsize=7)
-            latest = history[-1]
-            ax.text(
-                0.02, 0.95,
-                f"h_kalman={latest['height_m']:.2f}m  "
-                f"h_filt={latest['height_filt_cm']/100:.2f}m  "
-                f"conf={int(latest['height_conf'])}",
-                transform=ax.transAxes, fontsize=8, va="top",
-                family="monospace",
-            )
-        else:
-            ax.text(
-                0.5, 0.5,
-                "Waiting for 0x1E62 frames\n(height_kalman lives in payload tail)",
-                ha="center", va="center", transform=ax.transAxes,
-                fontsize=8, color="gray",
-            )
+    @staticmethod
+    def _wire_sizes(metrics: list[int]) -> np.ndarray:
+        return np.interp(np.log(np.maximum(metrics, 1)), np.log([200, 16_000]), [22, 167])
 
-    def _plot_status_series(self, ax: Any, value_key: str, title: str, ylabel: str, now: float) -> None:
-        ax.set_title(title)
-        ax.set_xlabel("seconds from now")
-        ax.set_ylabel(ylabel)
-        ax.grid(True, alpha=0.3)
-        plotted = False
-        for msg_id, color in ((0x1E62, "#d1495b"), (0x1E32, "#0077b6")):
-            history = self.status_history[msg_id]
-            if not history:
-                continue
-            xs = [item["t"] - now for item in history]
-            ys = [item[value_key] for item in history]
-            ax.plot(xs, ys, marker="o", markersize=3, linewidth=1.2, color=color, label=f"0x{msg_id:04X}")
-            plotted = True
-        if plotted:
-            ax.legend(loc="best")
+    def _plot_tracks(self, now: float) -> None:
+        packet = self.wire_frames[-1] if self.wire_frames else None
+        tracks = packet["points"] if packet else []
+        in_range = [p for p in tracks if math.hypot(*p[:3]) < self.range_m]
+        visible = [p for p in in_range if p[4] not in (1066, 1067)]
+        offsets = [(p[1], p[0]) for p in visible] or np.empty((0, 2))
+        sizes = self._wire_sizes([p[3] for p in visible])
+        self.track_dots.set_offsets(offsets)
+        self.track_dots.set_edgecolors(self._point_colors([p[2] for p in visible]))
+        self.track_dots.set_sizes(sizes)
+        self.overlay_tracks.set_offsets(offsets)
+        self.overlay_tracks.set_sizes(sizes * 0.65)
+        self.side_tracks.set_offsets([(math.hypot(*p[:2]), p[2]) for p in in_range] or np.empty((0, 2)))
+        self.side_tracks.set_edgecolors(self._point_colors([p[2] for p in in_range]))
+        self.side_tracks.set_sizes(self._wire_sizes([p[3] for p in in_range]) * 0.65)
+
+        if packet:
+            count = f"{len(visible)} in range"
+            vertical = sum(p[4] in (1066, 1067) for p in tracks)
+            note = f'Can persist · Packet {now - packet["t"]:.2f}s old · {len(tracks)} ({vertical} vert)'
+            nearest = min((math.hypot(*p[:3]) for p in visible), default=math.nan)
+            self.track_stats.set_text(f"{self._view_stats(visible)} · nearest {distance_text(nearest)}")
         else:
-            ax.text(0.5, 0.5, "No recent 1E62/1E32 samples", ha="center", va="center", transform=ax.transAxes)
+            count = "No update" if self.total_frames[1] else "Waiting"
+            note = "Tracks can persist"
+            self.track_stats.set_text("")
+        self.track_count.set_text(count)
+        self.track_note.set_text(note)
+
+    def _plot_avoidance(self, now: float) -> None:
+        history = self.status_history
+        fresh = bool(history) and now - history[-1][0] <= self.wire_window_sec
+        if now - self.angle_failure_at <= self.wire_window_sec:
+            sync, color = "FAILED", "#b73922"
+        elif fresh and history[-1][2].ramp_and_sync:
+            sync, color = "radar OK", "#007669"
+        else:
+            sync, color = "unconfirmed", "#975600"
+        self.sync_note.set_text(f"Angle sync   {sync}")
+        self.sync_note.set_color(color)
+        for wedge in self.sectors:
+            wedge.set_visible(False)
+        if fresh:
+            received, msg_id, report = history[-1]
+            active = report.active_sectors
+            self.report_note.set_text(
+                f"{msg_id:04X}   ·   {(now - received) * 1000:.0f} ms ago       Sectors  {len(active)}/16       "
+                f"Up  {distance_text(report.up_avoid_m)}       Down  {distance_text(report.btm_avoid_m)}       "
+                f"Height  {distance_text(report.height_m)}"
+            )
+            for sector in active:
+                radius = sector.distance_m * math.cos(math.radians(sector.elevation_deg))
+                if radius > 0:
+                    wedge = self.sectors[sector.index]
+                    wedge.set_radius(min(radius, self.range_m))
+                    wedge.set_color(self._urgency_color(sector.distance_m))
+                    wedge.set_visible(True)
+        else:
+            self.report_note.set_text("Waiting for avoidance report")
+
+        times = [t - now for t, _, _ in history]
+        for line, field in zip(self.vertical_lines, ("up_avoid_m", "btm_avoid_m", "height_m")):
+            line.set_data(times, [getattr(r, field) for _, _, r in history])
+        self.ax_height.relim()
+        self.ax_height.autoscale_view(scalex=False)
+
+    def _plot_ground(self) -> None:
+        last = self.ground_frames[-1] if self.ground_frames else None
+        ground = last["points"] if last else []
+        self.side_ground.set_offsets([(math.hypot(x, y), z) for x, y, z in ground] or np.empty((0, 2)))
+        grid = np.zeros((48, 48))
+        rng = self.ground_range
+        hits = Counter()
+        for frame in self.ground_frames:
+            if frame["xy"]:
+                xs, ys = zip(*frame["xy"])
+                age = last["t"] - frame["t"]
+                hist, _, _ = np.histogram2d(xs, ys, bins=48, range=[(-rng, rng)] * 2)
+                grid += hist * max(0.3, 1.0 - age / self.ground_window_sec)
+                hits.update({(math.floor(y * 2), math.floor(x * 2)) for x, y in frame["xy"]})
+        self.density.set_data(np.log1p(grid))
+        self.density.set_clim(0, max(0.5, np.log1p(grid.max())))
+        # Count each 0.5 m cell once per scan, including empty scans in the denominator.
+        threshold = max(2, math.ceil(len(self.ground_frames) / 10))
+        stable = [(by / 2 + 0.25, bx / 2 + 0.25) for (by, bx), n in hits.items() if n >= threshold]
+        self.stable_dots.set_offsets(stable or np.empty((0, 2)))
+        count = f'{len(last["xy"])}/{last["total"]}' if last else "—"
+        self.raw_stats.set_text(
+            f"1E61 #{self.last_seq or 0}  ·  {self._frame_rate():.1f} Hz\n"
+            f"Ground   {count}   ·   {len(stable)} stable"
+        )
+
+    def _plot_near_history(self, now: float) -> None:
+        if self.near_frames:
+            times, frames = zip(*self.near_frames)
+            age = now - np.repeat(times, [len(f) for f in frames])
+            points = np.concatenate(frames)
+            self.range_history.set_offsets(np.column_stack((-age, points["range_mm"] * 0.001)))
+            recent = age <= 0.5
+            self.near_history.set_offsets(self._side_offsets(points[recent]))
+            if recent.any():
+                self.near_history.set_alpha(1 - 1.6 * age[recent])
+        else:
+            self.range_history.set_offsets(np.empty((0, 2)))
+            self.near_history.set_offsets(np.empty((0, 2)))
+
+    @staticmethod
+    def _side_offsets(points: np.ndarray) -> np.ndarray:
+        # Antenna-centred, with the RD2484R's 180° mounting yaw.
+        az = (points["azimuth_mrad"] + 0.5) * 0.001
+        el = (points["elevation_plus_tau_mrad"] + 0.5) * 0.001 - math.tau
+        horizontal = points["range_mm"] * 0.001 * np.cos(el)
+        return np.column_stack((-horizontal * np.sin(az), -horizontal * np.cos(az)))
+
+    def _redraw_scan(self, now: float, force: bool) -> None:
+        raw = self.raw_frame
+        if raw and now - raw["t"] > self.wire_window_sec:
+            raw = None
+        pcla = self.pcla_frames[-1] if self.pcla_frames else None
+        unpaired = False
+        if raw and pcla:
+            # At 900 rpm PCLA lag reached 44.7 ms, with at least 61 ms between scans.
+            lag_us = (pcla["time_us"] - raw["time_us"]) & 0xFFFFFFFF
+            unpaired = lag_us >= 55_000
+            if unpaired and not force:
+                # Bound the wait even if a new packet arrives on every poll.
+                due = self.last_redraw + self.refresh_interval
+                if now < min(due, max(raw["t"], pcla["t"])) + 0.05:
+                    return
+
+        self.last_redraw = now
+        empty = np.empty((0, 2))
+        if raw:
+            points = raw["points"]
+            visible = points[points["range_mm"] < self.raw_range * 1000]
+            near = visible["range_mm"] < 2000
+            xy = self._side_offsets(visible)
+            self.raw_dots.set_offsets(xy[~near])
+            self.near_dots.set_offsets(xy[near])
+            raw_count = f"{len(visible)} in range"
+            note = f'00F0  ·  #{raw["frame_id"]}'
+            if raw["fragments"] > 1:
+                note += f'  ({raw["fragment"]}/{raw["fragments"]})'
+            if unpaired:
+                note += "  ·  PCLA unpaired"
+            self.raw_note.set_text(note)
+            self.near_note.set_text(f"{near.sum()} below 2 m" if not self.show_near else "")
+        else:
+            self.raw_dots.set_offsets(empty)
+            self.near_dots.set_offsets(empty)
+            raw_count = "No update" if self.raw_frame else "Waiting"
+            self.raw_note.set_text("00F0")
+            self.near_note.set_text("")
+        self.raw_count.set_text(raw_count)
+
+        self._plot_candidates(pcla)
+        self._plot_tracks(now)
+        self._plot_avoidance(now)
+        self._plot_ground()
+        self._plot_near_history(now)
+        canvas = self.fig.canvas
+        if self._background is None:
+            canvas.draw_idle()
+        else:
+            canvas.restore_region(self._background)
+            self._draw_live_artists()
+            canvas.blit(self.fig.bbox)
 
     def _redraw_rti(self, now: float) -> None:
         self.ax_waterfall.clear()
@@ -1635,227 +1442,12 @@ class LivePlotter:
         now = time.monotonic()
         if not force and now - self.last_redraw < self.refresh_interval:
             return
-        self.last_redraw = now
-
+        self._prune_history(now)
         if self.rti_mode:
+            self.last_redraw = now
             self._redraw_rti(now)
-            return
-
-        self._prune_status_history(now)
-
-        self.ax_top.clear()
-        self.ax_side.clear()
-        self.ax_counts.clear()
-        self.ax_info.clear()
-        self.ax_zenith.clear()
-        self.ax_height.clear()
-
-        # ── Side antenna scope: wire last-2s + pcla latest by sector ───
-        # Semantics (verified against cap1):
-        #   - Wire ids are NOT per-target tracking; drawing per-id trails
-        #     creates fake trajectories. Show last 2 s of wire points as
-        #     plain scatter, size/alpha encode metric (signal strength).
-        #   - PCLA id 1..22 is an azimuth sector index. Color points by
-        #     sector so the rotating scan pattern is visible.
-        self.ax_top.set_title(self._ax_top_title())
-        # Standard PPI convention: forward at top of plot. 1E61 data
-        # has x=forward, y=right; we plot (screen_x, screen_y) = (y, x)
-        # so +x goes up (forward) and +y goes right on the display.
-        self.ax_top.set_xlabel("y (m, right →)")
-        self.ax_top.set_ylabel("x (m, ↑ forward)")
-        self.ax_top.set_xlim(-self.range_m, self.range_m)
-        self.ax_top.set_ylim(-self.range_m, self.range_m)
-        self.ax_top.set_aspect("equal", adjustable="box")
-        self.ax_top.grid(True, alpha=0.3)
-        self.ax_top.axhline(0.0, color="gray", linewidth=0.8)
-        self.ax_top.axvline(0.0, color="gray", linewidth=0.8)
-        self.ax_top.plot([0.0], [0.0], marker="^", color="black",
-                         markersize=8, zorder=5)
-
-        has_points = False
-        # Wire: last-N-seconds, color=z, size=metric (5s window smooths
-        # CFAR flicker; color tells operator the vertical position of each
-        # target so (x,y,z) is readable from a single panel).
-        all_wx, all_wy, all_wz, all_wm = [], [], [], []
-        for frame in self.wire_frames:
-            for x, y, z, m, _id in frame["points"]:
-                all_wx.append(x); all_wy.append(y)
-                all_wz.append(z); all_wm.append(m)
-        # Common z-color range keeps wire/pcla on the same colorbar
-        # (only used when terrain == generic/mountain; the categorical
-        # terrain modes override c= with explicit per-point colors).
-        Z_VMIN, Z_VMAX = -2.0, 3.0
-        uses_cmap = self.terrain in ("generic", "mountain")
-        wire_sc = None
-        if all_wx:
-            sizes = np.clip(np.array(all_wm) / 5.0, 12, 80)
-            kwargs = dict(c=all_wz, cmap="coolwarm",
-                          vmin=Z_VMIN, vmax=Z_VMAX,
-                          s=sizes, alpha=0.85,
-                          edgecolor="black", linewidth=0.3,
-                          label=f"wire latest (n={len(all_wx)}, "
-                                f"age={now - self.wire_frames[-1]['t']:.1f}s)")
-            kwargs = self._apply_terrain_colors(all_wz, kwargs)
-            # Note: plot (y_m, x_m) not (x_m, y_m) — forward-up PPI
-            wire_sc = self.ax_top.scatter(all_wy, all_wx, **kwargs)
-            has_points = True
-        # PCLA: latest frame, color=z (same colorbar), marker=x so it's
-        # visually distinct from wire dots even when they overlap
-        pcla_sc = None
-        if self.pcla_frames and self.pcla_frames[-1]["points"]:
-            pcla_pts = self.pcla_frames[-1]["points"]
-            px = [p[0] for p in pcla_pts]
-            py = [p[1] for p in pcla_pts]
-            pz = [p[2] for p in pcla_pts]
-            kwargs = dict(c=pz, cmap="coolwarm", vmin=Z_VMIN, vmax=Z_VMAX,
-                          marker="x", s=22, alpha=0.8, linewidths=1.2,
-                          label=f"pcla n={len(pcla_pts)} "
-                                f"sectors={len(self._pcla_sector_ids())}")
-            kwargs = self._apply_terrain_colors(pz, kwargs)
-            # Same axis swap as wire: (y_m, x_m) → (screen_x, screen_y)
-            pcla_sc = self.ax_top.scatter(py, px, **kwargs)
-            has_points = True
-        # Single shared colorbar for z (lazy-created). Only attach in
-        # cmap mode — terrain-categorical modes have no meaningful
-        # continuous scale.
-        if not uses_cmap and self._ax_top_cbar is not None:
-            try:
-                self._ax_top_cbar.ax.remove()
-            except Exception:
-                pass
-            self._ax_top_cbar = None
-        if uses_cmap and (wire_sc is not None or pcla_sc is not None):
-            sc_for_bar = wire_sc if wire_sc is not None else pcla_sc
-            if getattr(self, "_ax_top_cbar", None) is None:
-                self._ax_top_cbar = self.fig.colorbar(
-                    sc_for_bar, ax=self.ax_top,
-                    fraction=0.035, pad=0.02
-                )
-                self._ax_top_cbar.set_label("z (m,  blue ↓  red ↑)",
-                                            fontsize=8)
-            else:
-                self._ax_top_cbar.update_normal(sc_for_bar)
-        has_points = self._plot_sector_overlay(self.ax_top) or has_points
-        if has_points:
-            self.ax_top.legend(loc="upper right", fontsize=7)
         else:
-            self.ax_top.text(
-                0.5, 0.5,
-                "No wire / pcla in current window",
-                ha="center", va="center", transform=self.ax_top.transAxes,
-                fontsize=9, color="gray",
-            )
-
-        # ── Side view: z vs horizontal distance — last 2s of all types ─
-        # Wire + pcla + ground-latest combined, so heights at different
-        # distances are readable. Wire stands out in red; ground in teal;
-        # pcla in gray.
-        self.ax_side.set_title("Side View — Height vs Range (last 2s)")
-        self.ax_side.set_xlabel("horiz distance (m)")
-        self.ax_side.set_ylabel("z (m)")
-        self.ax_side.set_xlim(0, self.range_m)
-        self.ax_side.set_ylim(-5.0, 5.0)
-        self.ax_side.grid(True, alpha=0.3)
-        self.ax_side.axhline(0.0, color="gray", linewidth=0.8)
-        plotted_side = False
-        # Ground latest frame only (dense; stacking multiple would drown panel)
-        if self.ground_frames and self.ground_frames[-1]["points"]:
-            pts = self.ground_frames[-1]["points"]
-            if pts:
-                gh = [(p[0] ** 2 + p[1] ** 2) ** 0.5 for p in pts]
-                gz = [p[2] for p in pts]
-                self.ax_side.scatter(gh, gz, c="#2a9d8f", s=10, alpha=0.55,
-                                     label=f"ground latest (n={len(pts)})")
-                plotted_side = True
-        # Wire last-N-sec
-        wh_all, wz_all = [], []
-        for frame in self.wire_frames:
-            for x, y, z, _m, _id in frame["points"]:
-                wh_all.append((x * x + y * y) ** 0.5)
-                wz_all.append(z)
-        if wh_all:
-            self.ax_side.scatter(wh_all, wz_all, c="#e76f51", s=25, alpha=0.8,
-                                 label=f"wire (n={len(wh_all)})")
-            plotted_side = True
-        # PCLA latest
-        if self.pcla_frames and self.pcla_frames[-1]["points"]:
-            pts = self.pcla_frames[-1]["points"]
-            ph = [(p[0] ** 2 + p[1] ** 2) ** 0.5 for p in pts]
-            pz = [p[2] for p in pts]
-            self.ax_side.scatter(ph, pz, c="#777777", s=12, marker="x",
-                                 alpha=0.6, label=f"pcla (n={len(pts)})")
-            plotted_side = True
-        if plotted_side:
-            self.ax_side.legend(loc="upper right", fontsize=7)
-
-        # ── Top-antenna zenith panel ──────────────────────────────────────
-        # 1E61 subtype=0 ground_points come from the fixed-height pipeline
-        # driven by the 4×4 upward array. Plot top-down with z as color so
-        # terrain undulations and ground-plane tilt become readable. Origin
-        # marker is the drone; range rings at 3/5/10 m give distance sense.
-        self._plot_zenith_panel(now)
-
-        # ── Height-fusion timeseries ─────────────────────────────────────
-        self._plot_height_timeseries(now)
-
-        self._plot_status_series(self.ax_counts, "btm_m", "Bottom Avoid Distance", "meters", now)
-
-        counts = [
-            self.latest_counts.get(0, 0),
-            self.latest_counts.get(1, 0),
-            self.latest_counts.get(2, 0),
-        ]
-        wire_dist = self._wire_nearest_distance()
-        pcla_metric = self._pcla_min_metric()
-        pcla_sectors = self._pcla_sector_ids()
-        latest_1e62 = self.latest_status.get(0x1E62)
-        latest_1e32 = self.latest_status.get(0x1E32)
-        gnd_count = self._ground_point_count()
-        wire_last_n = sum(len(f["points"]) for f in self.wire_frames)
-        stable_count = len(self._extract_stable_reflectors(bin_size=0.5))
-        info_lines = [
-            f"last seq: {self.last_seq if self.last_seq is not None else 'n/a'}",
-            f"1E61 fps: {self._frame_rate():.1f}",
-            f"latest payload_len: {self.last_payload_len}",
-            f"latest counts: gnd={counts[0]} wire={counts[1]} pcla={counts[2]}",
-            f"empty 1E61 streak: {self.empty_1e61_streak}",
-            f"ground pts (this frame): {gnd_count}",
-            f"stable reflectors: {stable_count} (≥{int(self.stable_threshold_pct*100)}% hit)",
-            f"wire latest frame: {wire_last_n} pts",
-            f"wire nearest: {wire_dist:.2f} m" if wire_dist is not None else "wire nearest: n/a",
-            self._wire_z_range_line(),
-            f"pcla sectors present: {len(pcla_sectors)}/22 {pcla_sectors}",
-            self._pcla_z_range_line(),
-            f"pcla min metric: {pcla_metric}" if pcla_metric is not None else "pcla min metric: n/a",
-            (
-                f"1E62: btm={latest_1e62['btm_m']:.2f}m up={latest_1e62['up_m']:.2f}m "
-                f"height={latest_1e62['height_m']:.2f}m active={int(latest_1e62['active_sectors'])}"
-                if latest_1e62 is not None
-                else "1E62 latest: n/a"
-            ),
-            (
-                f"1E32: btm={latest_1e32['btm_m']:.2f}m up={latest_1e32['up_m']:.2f}m "
-                f"height={latest_1e32['height_m']:.2f}m active={int(latest_1e32['active_sectors'])}"
-                if latest_1e32 is not None
-                else "1E32 latest: n/a"
-            ),
-            f"history window: {self.history_sec:.1f}s",
-            f"terrain: {self.terrain}  [press 't' to cycle]",
-            (
-                f"last non-empty 1E61: {datetime.fromtimestamp(self.last_nonempty_1e61_wall).strftime('%H:%M:%S')}"
-                if self.last_nonempty_1e61_wall
-                else "last non-empty 1E61: never"
-            ),
-            "if 1E61 stays empty: check height gate / terrain_mode / point-count filters",
-        ]
-        if self.last_update_wall:
-            info_lines.append(
-                f"last update: {datetime.fromtimestamp(self.last_update_wall).strftime('%H:%M:%S')}"
-            )
-        self.ax_info.axis("off")
-        self.ax_info.set_title("Radar Summary")
-        self.ax_info.text(0.02, 0.98, "\n".join(info_lines), va="top", ha="left", family="monospace")
-        self.fig.canvas.draw_idle()
+            self._redraw_scan(now, force)
 
 
 class RadarClient:
@@ -1869,13 +1461,16 @@ class RadarClient:
             print(f"[warn] capture disabled: {exc}")
             self.capture_root = None
         self.plotter = self._init_plotter(config)
+        self._plot_updates = deque(maxlen=256)
+        self._reported_angle_sync_failure = False
+        self.running = True
         self.start_monotonic = time.monotonic()
         self.control_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.v2_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.control_sock.bind((config.local_ip, config.control_local_port))
-        self.v2_sock.bind((config.local_ip, config.v2_local_port))
-        self.control_sock.setblocking(False)
-        self.v2_sock.setblocking(False)
+        for sock, port in ((self.control_sock, config.control_local_port), (self.v2_sock, config.v2_local_port)):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
+            sock.bind((config.local_ip, port))
+            sock.setblocking(False)
         self.v1_seq = 0
         self.time_sync_counter = 0
         self.data_transfer = DataTransferState()
@@ -1913,7 +1508,8 @@ class RadarClient:
         self.tasks = [
             PeriodicTask("flight_pos", 1.0 / config.pos_hz, self._build_flight_pos_payload, 0x1E21, now),
             PeriodicTask("flight_debug", 1.0 / config.debug_hz, self._build_flight_debug_payload, 0x1E25, now),
-            PeriodicTask("time_sync", 1.0 / config.time_hz, self._build_time_sync_payload, 0x1E27, now),
+            PeriodicTask("time_sync", 1.0 / config.time_hz, self._build_time_sync_payload, 0x1E27, now,
+                         sender=0x18, receiver=0x78, flags=0),
         ]
         # --sim-esc: impersonate ESC with the exact periodic stream observed
         # on a real CAN-attached T40 ESC (bottom_data_pack + imu_inter_pack +
@@ -2050,24 +1646,35 @@ class RadarClient:
             raw_frame,
         )
 
-    def _capture_perception_frame(self, frame: V2Frame) -> None:
-        subtype = frame.payload[65] if len(frame.payload) > 65 else -1
+    def _handle_perception_frame(self, frame: V2Frame) -> None:
+        payload = frame.payload
+        subtype = int.from_bytes(payload[65:69], "little") if len(payload) >= PERCEPTION_1E61_HEADER_LEN else -1
         subtype_name = perception_subtype_name(subtype)
         stem = f"1e61_seq{frame.seq:010d}_sub{subtype}_{safe_label(subtype_name)}"
-        self._write_capture_bytes(f"perception/{stem}.bin", frame.payload)
+        self._write_capture_bytes(f"perception/{stem}.bin", payload)
         try:
-            decoded_subtype, entries = decode_perception_1e61_entries(frame.payload)
+            subtype, entries = decode_perception_1e61_entries(payload)
         except ValueError as exc:
+            print(f"[rx/v2] {exc}")
             self._write_capture_json(
                 f"perception/{stem}.json",
                 {
                     "seq": frame.seq,
                     "sender": f"0x{frame.sender:04X}",
                     "receiver": f"0x{frame.receiver:04X}",
-                    "payload_len": len(frame.payload),
+                    "payload_len": len(payload),
                     "error": str(exc),
                 },
             )
+            return
+        time_us = struct.unpack_from("<I", payload, 55)[0]
+        if payload[63] & 0x08 and not self._reported_angle_sync_failure:
+            self._reported_angle_sync_failure = True
+            print("[sync] Startup angle check failed or timed out (1E61 +63 bit 3). "
+                  "Restarting the client does not repeat the check.")
+        self._plot(LivePlotter.update_perception, frame.seq, subtype, entries, time_us, payload[63])
+        print(format_perception_1e61(subtype, entries, len(payload), self.config.dump_entries))
+        if self.capture_root is None:
             return
         self._write_capture_json(
             f"perception/{stem}.json",
@@ -2075,36 +1682,18 @@ class RadarClient:
                 "seq": frame.seq,
                 "sender": f"0x{frame.sender:04X}",
                 "receiver": f"0x{frame.receiver:04X}",
-                "payload_len": len(frame.payload),
-                "subtype": decoded_subtype,
-                "subtype_name": perception_subtype_name(decoded_subtype),
-                "dds_hint": PERCEPTION_DDS_HINTS.get(decoded_subtype),
+                "payload_len": len(payload),
+                "subtype": subtype,
+                "subtype_name": perception_subtype_name(subtype),
+                "dds_hint": PERCEPTION_DDS_HINTS.get(subtype),
                 "entry_count": len(entries),
-                "header_hex": frame.payload[:PERCEPTION_1E61_HEADER_LEN].hex(),
+                "header_hex": payload[:PERCEPTION_1E61_HEADER_LEN].hex(),
                 "entry_preview": entries[: min(32, len(entries))],
             },
         )
         self._write_capture_text(
             f"perception/{stem}.csv",
-            build_perception_csv(decoded_subtype, entries),
-        )
-
-    def _capture_blackbox_frame(self, frame: V2Frame) -> None:
-        stem = f"f000_seq{frame.seq:010d}"
-        self._write_capture_bytes(f"blackbox/{stem}.bin", frame.payload)
-        last_u32 = None
-        if len(frame.payload) >= 4:
-            last_u32 = f"0x{struct.unpack_from('<I', frame.payload, len(frame.payload) - 4)[0]:08X}"
-        self._write_capture_json(
-            f"blackbox/{stem}.json",
-            {
-                "seq": frame.seq,
-                "sender": f"0x{frame.sender:04X}",
-                "receiver": f"0x{frame.receiver:04X}",
-                "payload_len": len(frame.payload),
-                "last_u32_le": last_u32,
-                "note": "raw blackbox V2 chunk; reassembly format still under analysis",
-            },
+            build_perception_csv(subtype, entries),
         )
 
     def _current_simulated_motion(self) -> tuple[float, float, float, float, float, float]:
@@ -2155,11 +1744,11 @@ class RadarClient:
                 return 1
         return cfg.flight_mode & 0xFF
 
-    def _build_flight_pos_payload(self) -> bytes:
+    def _build_flight_pos_payload(self, *, for_sync: bool = False) -> bytes:
         payload = bytearray(66)
         cfg = self.config
         pos_x_m, pos_y_m, pos_z_m, vel_x_mps, vel_y_mps, vel_z_mps = self._current_simulated_motion()
-        struct.pack_into("<4f", payload, 0, 0.0, 0.0, 0.0, 1.0)
+        struct.pack_into("<4f", payload, 0, 1.0, 0.0, 0.0, 0.0)
         struct.pack_into("<h", payload, 16, encode_scaled_i16(pos_x_m, 0.001))
         struct.pack_into("<h", payload, 18, encode_scaled_i16(pos_y_m, 0.001))
         struct.pack_into("<h", payload, 20, encode_scaled_i16(pos_z_m, 0.001))
@@ -2175,13 +1764,13 @@ class RadarClient:
         struct.pack_into("<d", payload, 40, cfg.lat_deg)
         struct.pack_into("<d", payload, 48, cfg.lon_deg)
         payload[56] = cfg.gps_valid & 0xFF
-        struct.pack_into("<d", payload, 57, time.time())
-        payload[65] = cfg.pose_tag & 0xFF
+        struct.pack_into("<Q", payload, 57, time.monotonic_ns() // 1000)
+        payload[65] = (cfg.pose_tag & 0xFF) or int(for_sync)
         return bytes(payload)
 
     def _build_time_sync_payload(self) -> bytes:
         self.time_sync_counter += 1
-        return build_time_sync_payload(self.time_sync_counter)
+        return build_time_sync_payload(self.time_sync_counter, self._build_flight_pos_payload(for_sync=True))
 
     def _next_seq(self) -> int:
         value = self.v1_seq & 0xFFFF
@@ -2237,12 +1826,33 @@ class RadarClient:
                 f"data_end_type_{self.config.send_data_end_type}",
             )
 
+    def _plot(self, update: Callable, *args: Any) -> None:
+        if self.plotter is not None:
+            self._plot_updates.append((update, time.monotonic(), args))
+
     def run(self) -> None:
+        if self.plotter is None:
+            self._io_loop()
+            return
+
+        # Matplotlib runs on the main thread. A slow redraw must not stall CAN or UDP.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            link = pool.submit(self._io_loop)
+            try:
+                while self.running and not link.done() and self.plotter.is_alive():
+                    while self._plot_updates:
+                        update, received, args = self._plot_updates.popleft()
+                        update(self.plotter, received, *args)
+                    self.plotter.poll()
+            finally:
+                self.running = False
+            link.result()
+
+    def _io_loop(self) -> None:
+        if not self.running:
+            return
         self.send_one_shots()
-        while True:
-            if self.plotter is not None and not self.plotter.is_alive():
-                print("[info] plot window closed, exiting")
-                break
+        while self.running:
             now = time.monotonic()
             timeout = 0.25
             for task in self.tasks:
@@ -2258,13 +1868,13 @@ class RadarClient:
             # Replay ESC stream (if loaded)
             if self._replay_events:
                 timeout = min(timeout, self._tick_replay(now))
-            if self.plotter is not None:
-                timeout = min(timeout, 0.05)
             read_socks = [self.control_sock, self.v2_sock]
             if self.can_device is not None:
                 read_socks.append(self.can_device.sock)
             readable, _, _ = select.select(read_socks, [], [], timeout)
             for sock_obj in readable:
+                if not self.running:
+                    return
                 if self.can_device is not None and sock_obj is self.can_device.sock:
                     self._handle_can_readable()
                     continue
@@ -2273,8 +1883,6 @@ class RadarClient:
                     self.handle_v1_datagram(data, peer)
                 else:
                     self.handle_v2_datagram(data, peer)
-            if self.plotter is not None:
-                self.plotter.poll()
 
     def handle_v1_datagram(self, data: bytes, peer: tuple[str, int]) -> None:
         frame = parse_v1_frame(data)
@@ -2298,14 +1906,24 @@ class RadarClient:
         # Handle BEFORE the generic print paths so we log the forward/ACK
         # action alongside the rx log.
         if cmd_set == 0x1E and cmd_id in MOTOR_CMD_IDS:
+            if frame.msg_id == 0x1E0D and (
+                peer != (self.config.radar_ip, self.config.control_remote_port)
+                or frame.sender != 0x78 or frame.receiver != 0x18
+                or frame.flags != 0 or len(frame.payload) != 7
+            ):
+                return
             if self._handle_motor_cmd(frame, data, cmd_id):
                 return
         if frame.msg_id == 0x1EFD:
             self._handle_data_transfer(frame)
-        elif frame.msg_id in (0x1E62, 0x1E32) and len(frame.payload) == 116:
-            if self.plotter is not None:
-                self.plotter.update_v1_status(frame.msg_id, frame.seq, frame.payload)
-            print(summarize_avoidance_result(frame.msg_id, frame.payload))
+        elif frame.msg_id in (0x1E62, 0x1E32):
+            try:
+                result = decode_avoidance_result(frame.payload)
+            except ValueError as exc:
+                print(f"[rx/v1] {exc}")
+                return
+            self._plot(LivePlotter.update_v1_status, frame.msg_id, result)
+            print(format_avoidance_result(result))
         elif frame.payload:
             print(hexdump(frame.payload[: min(48, len(frame.payload))]))
 
@@ -2430,146 +2048,75 @@ class RadarClient:
         except OSError:
             pass
 
-    def _send_motor_stop_on_can(self) -> None:
-        """Emit a final motor_speed=0 DUML on CAN before releasing the
-        bridge. Many ESCs hold the last commanded speed if no new
-        setpoint arrives within their safety timeout — explicitly
-        zeroing gives a deterministic ramp-down instead of relying on
-        that timeout. Sender/receiver match what app.elf uses for its
-        own motor_speed frames (RADAR:esc → DEV:esc).
-        """
-        if self.can_device is None:
-            return
-        frame = build_v1_frame(
-            msg_id=0x1E80,          # cmd_set=0x1E, cmd_id=0x80 motor_speed
-            payload=bytes([0, 0]),  # 2B u16 LE = 0 rpm setpoint
-            seq=self._next_seq(),
-            sender=0x78,            # RADAR:esc (packed = (3<<5)|0x18)
-            receiver=0x18,          # DEV:esc
-            flags=0x00,
-        )
+    def _send_to_esc(self, frame: bytes) -> None:
+        can_id = self.config.can_tx_id
+        for offset in range(0, len(frame), 8):
+            chunk = frame[offset:offset + 8]
+            self.can_device.send_can(can_id, chunk)
+            self._log_can_raw(can_id, chunk)
+        self._log_can_duml("UDP_TO_CAN", can_id, frame)
+
+    def close(self) -> bool:
+        """Return whether the stop commands were sent. RPM needs separate feedback."""
+        self.running = False
+        cfg = self.config
+        messages = []
+        sent = True
         try:
-            for offset in range(0, len(frame), 8):
-                chunk = frame[offset : offset + 8]
-                self.can_device.send_can(self.config.can_tx_id, chunk)
-                self._log_can_raw(self.config.can_tx_id, chunk)
-            self._log_can_duml("UDP_TO_CAN", self.config.can_tx_id, frame)
-        except OSError as exc:
-            print(f"[bridge] shutdown motor-stop tx failed: {exc}")
-            return
-        # Short grace period so the kernel CAN queue is actually flushed
-        # to the wire before we tear the socket down.
-        time.sleep(0.05)
-        print(f"[bridge] shutdown: sent motor_speed=0 to ESC "
-              f"({len(frame)}B → can_id=0x{self.config.can_tx_id:03X})")
-
-    def _send_motor_stop_via_udp(self) -> None:
-        """Send a 0x1E22 flight_ctrl (motor_stop) to app.elf over UDP.
-
-        This is the DUML command that a real FC would issue to bring
-        app.elf's motor FSM back down — if the radar's session was
-        promoted to MOTOR_RUNNING_NORMAL by us (via flight_pos
-        keepalive + DFA activation), leaving it in that state at client
-        exit can leave the motor FSM and `unk_282DEC` stuck, which has
-        been observed to affect the next boot's initialisation.
-
-        This is fire-and-forget. If the control socket is already
-        gone (or was never opened) we silently skip.
-        """
-        sock = getattr(self, "control_sock", None)
-        if sock is None:
-            return
-        try:
-            payload = build_flight_ctrl_payload(
-                sub_id=self.config.motor_start_subid, start_motor=False)
-            frame = build_v1_frame(
-                msg_id=0x1E22,
-                payload=payload,
-                seq=self._next_seq(),
-                sender=self.config.sender,
-                receiver=self.config.receiver,
-                flags=self.config.flags,
-            )
-            sock.sendto(frame, (self.config.radar_ip,
-                                 self.config.control_remote_port))
-            print(f"[shutdown] sent 0x1E22 flight_ctrl motor_stop "
-                  f"(sub_id={self.config.motor_start_subid}) → "
-                  f"{self.config.radar_ip}:{self.config.control_remote_port}")
-        except OSError as exc:
-            print(f"[shutdown] motor_stop UDP tx failed: {exc}")
-
-    def close(self) -> None:
-        """Graceful shutdown. Safe to call multiple times.
-
-        Order matters:
-          (1) tell app.elf via UDP to stop the motor (DFA command),
-              so the firmware's motor FSM / unk_282DEC unwinds cleanly;
-          (2) give app.elf ~150 ms to process that before tearing
-              down the CAN / UDP paths;
-          (3) drive ESC to 0 rpm on CAN (if bridge is up);
-          (4) flush disk logs;
-          (5) close sockets.
-        """
-        # 1) UDP motor-stop (fire-and-forget)
-        self._send_motor_stop_via_udp()
-        # 2) Short grace period so app.elf can dispatch the flight_ctrl
-        #    and start its own shutdown path. This is empirical — ~100 ms
-        #    is enough for sub_3E85C + set_motor_state_from_fc(0).
-        try:
-            time.sleep(0.15)
-        except Exception:
-            pass
-        # 3) If a physical CAN bridge is up, command the ESC to stop
-        #    before we drop the bus.
-        if getattr(self, "can_device", None) is not None:
-            self._send_motor_stop_on_can()
-            try:
-                self.can_device.close()
-            except OSError:
-                pass
-            self.can_device = None
-        # 4) Flush and close the capture log handles.
-        for attr in ("_can_raw_log_fh", "_can_duml_log_fh", "_recorder_log_fh"):
-            fh = getattr(self, attr, None)
-            if fh is not None:
+            if self.control_sock is not None:
+                payload = build_flight_ctrl_payload(cfg.motor_start_subid, False)
+                frame = build_v1_frame(0x1E22, payload, self._next_seq(), cfg.sender, cfg.receiver, cfg.flags)
                 try:
-                    fh.flush()
-                    fh.close()
-                except OSError:
-                    pass
-                setattr(self, attr, None)
-        # 5) Close the UDP sockets.
-        for attr in ("control_sock", "v2_sock"):
-            sock = getattr(self, attr, None)
-            if sock is not None:
+                    self.control_sock.sendto(frame, (cfg.radar_ip, cfg.control_remote_port))
+                    messages.append(f"[shutdown] sent 0x1E22 flight_ctrl motor_stop "
+                                    f"(sub_id={cfg.motor_start_subid}) → {cfg.radar_ip}:{cfg.control_remote_port}")
+                except OSError as exc:
+                    sent = False
+                    messages.append(f"[shutdown] motor_stop UDP tx failed: {exc}")
+                time.sleep(0.15)  # Allow the radar to process flight_ctrl before stopping the ESC.
+
+            if self.can_device is not None:
+                frame = build_v1_frame(0x1E80, b"\0\0", self._next_seq(), 0x78, 0x18, 0)
                 try:
-                    sock.close()
-                except OSError:
-                    pass
-                setattr(self, attr, None)
+                    self._send_to_esc(frame)
+                    time.sleep(0.05)
+                    messages.append(f"[bridge] shutdown: sent motor_speed=0 to ESC "
+                                    f"({len(frame)}B → can_id=0x{cfg.can_tx_id:03X})")
+                except OSError as exc:
+                    sent = False
+                    messages.append(f"[bridge] shutdown motor-stop tx failed: {exc}")
+        finally:
+            for name in ("can_device", "_can_raw_log_fh", "_can_duml_log_fh", "_recorder_log_fh",
+                         "control_sock", "v2_sock"):
+                handle = getattr(self, name)
+                if handle is not None:
+                    with suppress(OSError):
+                        handle.close()
+                    setattr(self, name, None)
+
+        # A broken stdout must never interrupt the stop sequence.
+        if messages:
+            with suppress(OSError):
+                print(*messages, sep="\n")
+        return sent
 
     def _handle_motor_cmd(self, frame: V1Frame, raw: bytes, cmd_id: int) -> bool:
         """Route motor/ESC DUML (cmd_set=0x1E). Returns True if we handled it
         and the caller should skip the generic hexdump path."""
         label = MOTOR_CMD_IDS.get(cmd_id, f"0x{cmd_id:02X}")
+        if cmd_id == 0x0D:
+            label += f" reported_ok={frame.payload[2]}"
         is_response = (frame.flags & 0x80) != 0
         direction = "app→esc" if not is_response else "esc→app(ack)"
         if self.can_device is not None:
             # The ESC routes PC Assistant traffic (e.g. 0x1EF9) straight back onto CAN.
-            if frame.receiver == 0x0A:
+            if not self.running or frame.receiver == 0x0A:
                 return False
-            # Transparent bridge: split the DUML bytes into 8B CAN chunks
-            # ourselves so we can log each chunk individually (candump
-            # parity) instead of relying on SocketCANDevice.send_stream.
             try:
-                for offset in range(0, len(raw), 8):
-                    chunk = raw[offset : offset + 8]
-                    self.can_device.send_can(self.config.can_tx_id, chunk)
-                    self._log_can_raw(self.config.can_tx_id, chunk)
+                self._send_to_esc(raw)
             except OSError as exc:
                 print(f"[bridge] CAN tx failed: {exc}")
                 return False
-            self._log_can_duml("UDP_TO_CAN", self.config.can_tx_id, raw)
             print(
                 f"[bridge] UDP→CAN {direction} motor_{label} "
                 f"cmd_id=0x{cmd_id:02X} {len(raw)}B → can_id=0x{self.config.can_tx_id:03X}"
@@ -2616,7 +2163,7 @@ class RadarClient:
                 except Exception as exc:
                     print(f"[sim] F9 echo failed: {exc}")
                 return True
-            if cmd_id in (0x80, 0x81, 0x82, 0x09, 0x0A):
+            if cmd_id in (0x80, 0x81, 0x82, 0x09, 0x0A, 0x0D):
                 # Fire-and-forget — app.elf does not register a callback
                 # (sub_3321C / sub_30208 paths). Just log and swallow.
                 print(
@@ -2635,7 +2182,7 @@ class RadarClient:
     def _handle_can_readable(self) -> None:
         """Pump ready CAN frames through DumlStreamParser and relay
         complete DUML frames back to app.elf over UDP."""
-        while True:
+        while self.running:
             try:
                 can_id, dlc, data, _, _, is_err = self.can_device.recv()
             except BlockingIOError:
@@ -2820,8 +2367,7 @@ class RadarClient:
                     values = np.pad(values, (0, 256 - usable))
                 elif usable > 256:
                     values = values[:256]
-                if self.plotter is not None:
-                    self.plotter.update_rti(values)
+                self._plot(LivePlotter.update_rti, values)
                 self._write_capture_bytes(
                     f"rti/frame_{dt.current_frame_index:06d}.bin",
                     bytes(dt.data_buf),
@@ -2842,18 +2388,18 @@ class RadarClient:
             f"sender=0x{frame.sender:04X} receiver=0x{frame.receiver:04X} from={peer[0]}:{peer[1]}"
         )
         if frame.msg_id == 0x1E61:
-            self._capture_perception_frame(frame)
+            self._handle_perception_frame(frame)
+        elif frame.msg_id == 0x00F0:
             try:
-                subtype, entries = decode_perception_1e61_entries(frame.payload)
+                meta, points = decode_blackbox_00f0(frame.payload)
             except ValueError as exc:
-                print(str(exc))
-            else:
-                if self.plotter is not None:
-                    self.plotter.update_perception(frame.seq, subtype, entries, len(frame.payload))
-                print(format_perception_1e61(subtype, entries, len(frame.payload), self.config.dump_entries))
-        elif frame.msg_id == 0xF000:
-            self._capture_blackbox_frame(frame)
-            print(parse_blackbox_f000(frame.payload))
+                print(f"[rx/v2] {exc}")
+                return
+            print(f"[00F0] frame={meta['frame_id']} fragment={meta['fragment']}/{meta['fragments']} "
+                  f"points={len(points)}")
+            self._write_capture_json(f"blackbox/00f0_seq{frame.seq:010d}.json", meta)
+            if not self.config.rti_mode:
+                self._plot(LivePlotter.update_raw, meta, points)
         elif frame.payload:
             print(hexdump(frame.payload[: min(64, len(frame.payload))]))
 
@@ -2877,22 +2423,22 @@ def parse_args() -> ClientConfig:
     parser.add_argument("--sim-recorder", action="store_true",
                         help="Acknowledge radar recorder RPCs (0x03D7) on the bench. "
                              "Use --capture-dir to save requests and replies as JSONL.")
-    parser.add_argument("--plot", action="store_true")
+    parser.add_argument("--plot", action="store_true",
+                        help="Show returns, candidates and tracks. Keys: n near zoom, w Wire overlay, "
+                             "v expand side and ground, t terrain colours.")
     parser.add_argument("--plot-range-m", type=float, default=25.0)
     parser.add_argument("--plot-history-sec", type=float, default=3.0)
     parser.add_argument("--plot-refresh-hz", type=float, default=10.0)
     parser.add_argument("--plot-wire-window-sec", type=float, default=1.0,
-                        help="Wire/PCLA accumulation window (sec). Lower "
-                             "= more responsive to rotation, higher = more "
-                             "CFAR smoothing. Default 1.0")
+                        help="Maximum age of live points, tracks and sectors (seconds, default 1.0).")
     parser.add_argument("--plot-ground-window-sec", type=float, default=2.0,
                         help="Ground_points density heatmap window (sec). "
                              "Default 2.0")
     parser.add_argument("--plot-terrain",
                         choices=("generic", "ground", "mountain", "fruiter"),
                         default="generic",
-                        help="Terrain mode for point colouring. "
-                             "'generic' keeps the coolwarm z-height colormap. "
+                        help="Candidate and track colours. "
+                             "'generic' colours points by height. "
                              "'ground': z<-0.3m grey (ground), else red (obstacle). "
                              "'fruiter': z<-2 grey (below canopy), -2..+2 green "
                              "(canopy/work zone), >2 red (obstacle). 'mountain': "
@@ -2925,9 +2471,8 @@ def parse_args() -> ClientConfig:
                              "only enters pm3 on the 1→2 transition; static "
                              "flight_mode=2 leaves pm stuck at 1. 0 disables.")
     parser.add_argument("--flight-mode", type=lambda v: int(v, 0), default=2,
-                        help="flight mode byte in 0x1E21; must be 2 or 4 to activate avoidance chain. "
-                             "Height gate (1.6m) blocks avoidance for first ~50min on bench; "
-                             "counter at word_CACDEB2 auto-bypasses after 300 × 10s")
+                        help="Flight mode in 0x1E21. In mode 2 the 1.6 m height gate applies "
+                             "for the first 300 fusion cycles (about 3 s).")
     parser.add_argument("--flight-flags", type=lambda v: int(v, 0), default=0)
     parser.add_argument("--gps-valid", type=lambda v: int(v, 0), default=1)
     parser.add_argument("--pose-tag", type=lambda v: int(v, 0), default=0)
@@ -3111,20 +2656,16 @@ def main() -> int:
         return 1
     if client.capture_root is not None:
         print(f"[cfg] capture_session={client.capture_root}")
-    # Route SIGTERM through the same KeyboardInterrupt path as Ctrl-C so
-    # both `kill <pid>` and interactive interrupt trigger client.close()
-    # (which sends motor_speed=0 on CAN, flushes logs, closes sockets).
-    import signal
-    def _raise_kbd_interrupt(signum, _frame):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, _raise_kbd_interrupt)
+    def stop(signum, _frame):
+        client.running = False
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
     try:
         client.run()
-    except KeyboardInterrupt:
-        print("\n[info] stopped, running graceful shutdown...")
-        return 0
     finally:
-        client.close()
+        stop_sent = client.close()
+    return 0 if stop_sent else 1
 
 
 if __name__ == "__main__":

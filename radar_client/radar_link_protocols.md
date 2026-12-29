@@ -68,44 +68,127 @@ Sender `perception_v2_send_msg_1E61`. Payload = 69-byte header +
 
 Header (69 B):
 - +0..+2: sequence counters
-- +3: record count `N`
-- +5: packed flags
-- +7..+66: state snapshot (session id, timestamps, sensor mode, calibration
-  flags, drone-state bits) — copied verbatim from caller context
-- +65: **subtype (u16)** — 0 = ground, 1 = wire, 2 = pcla
-- +67..+68: reserved
+- +3..+4: u16 record count `N`
+- +5..+6: packed flags
+- +7..+64: pose, height, timestamps and sync flags. For PCLA, the
+  radar timestamp at +55 (µs) shares its low 32 bits with the clock
+  used by `00F0`.
+- +65..+68: u32 subtype (0 ground, 1 wire, 2 PCLA)
+
+Check for exactly `69 + 16*N` bytes even when both CRCs pass. The
+ground sender at `0x584EC` and the empty keepalive at `0x589AC`
+share buffer `0x18154C`. Interleaving their writes can leave a
+valid header paired with the other sender's packet length.
 
 16-byte record (all three subtypes use the same layout `<H f f f H>`):
 - +0  u16 id
 - +2  f32 x (body forward, m)
-- +6  f32 y (body right, m)
+- +6  f32 y (body left, m)
 - +10 f32 z (body up, m)
 - +14 u16 metric
 
-Per-subtype semantics (source = side rotating array for all three):
+Per-subtype semantics
 
 | subtype | builder                                                  | `id`                       | `metric`                         |
 | ------- | -------------------------------------------------------- | -------------------------- | -------------------------------- |
 | 0       | `ground_points_build_and_send_perception_msg_1E61`       | 0 (never set)              | 0 (never set)                    |
-| 1       | `wire_candidates_build_and_send_perception_msg_1E61`     | tracker slot id            | scaled reflection strength       |
-| 2       | `pcla_build_and_send_perception_msg_1E61`                | **azimuth sector index**   | scaled per-point strength        |
+| 1       | `wire_candidates_build_and_send_perception_msg_1E61`     | detection index or reserved ID | `int(power / 100)`             |
+| 2       | `pcla_build_and_send_perception_msg_1E61`                | frame-local cluster ID     | scaled per-point strength        |
 
 Notes:
-- "ground_points" is a firmware naming artifact — subtype 0 is the
-  side-rotating array's below-horizon beam output, not the top antenna.
-  Top 4×4 does **not** appear on the perception UDP channel; its only
-  network-visible output is the height tail in 1E62/1E32.
-- Wire `id` is **not per-target tracking** — the tracker reuses slot
-  ids, so the same id can jump to unrelated coordinates across frames.
-- PCLA `id` ∈ 1..22 is an azimuth bin, not a class label; multiple
-  records in a frame share the same id.
+- Ground points come from the rotating side array.
+- Wire reports tracked candidates. An ordinary ID is the one-based
+  index of the last associated detection. Two tracks can have the same
+  ID in one packet. IDs 1066 and 1067 carry downward and upward
+  candidates excluded from horizontal sectors.
+- PCLA points share a cluster ID within one scan. Plot `(-y, x)` for a
+  forward-up display.
+- A new Wire packet can repeat a track that has received no new
+  measurements for seconds. The packet age in `--plot` measures time
+  since reception. The last detection time is unknown.
+
+#### Tracking and publication
+
+`0x4EEA8` submits detections to `0x548F8`. Recorder events `0x3100+i`
+contain the first 64 detections before the coordinate transform.
+PCLA is a separate output. For example, `0x4DE18` omits points beyond
+20 m from PCLA even when their cluster reaches the tracker.
+
+`0x5141C` maintains 64 tracks. Each update subtracts 0.5 from
+`quality`. An associated detection can add up to 10, capped at 100.
+New tracks start at 30. The horizontal distance selects the thresholds.
+
+| Horizontal distance | Enable | Disable | Clear slot |
+| --- | --- | --- | --- |
+| ≤ 12 m in RF profile 1, ≤ 17 m otherwise | > 43 | < 25 | < 20 |
+| Beyond that limit | > 60 | < 40 | < 20 |
+
+Between thresholds the previous validity flag persists. A confirmed
+near track at 100 loses validity on the 151st consecutive miss and
+clears on the 161st. Wire sends every sixth tracker update. The UDP
+point carries neither quality nor time since the last detection.
 
 ### 2.4 `blackbox_over_net_v2` — msg `0x00F0`
 
-Sender `blackbox_v2_send_msg_F000`. `task_pcl_blackbox_publish` packs
-point-cloud / target data into `byte_C442FB8` and sends it as
-fragments; the last fragment appends `frame_crc32`. Each fragment
-carries up to ~5000 points × 12 bytes (xyz in mm + angles).
+On RD2484R v06.24.01.19, `0x4CBF8` publishes side returns before
+PCLA filtering. Each fragment has a 19-byte header (`<3sHIIH4B`),
+then up to 5,000 points. The last fragment ends after its points.
+
+| Offset | Field |
+| --- | --- |
+| 0–2 | `03 10 07` |
+| 3–4 | Frame ID |
+| 5–8, 9–12 | Radar time and first sector time in the FC clock (µs, low 32 bits) |
+| 13–14 | Point data size in bytes |
+| 15, 16 | Fragment number (from 1), fragment count |
+| 17, 18 | Byte sums modulo 256 over `payload[19:]` and `payload[1:18]` |
+
+Each point is `<6H` in order of azimuth (mrad), elevation plus 2π
+(mrad), slant range (mm), power, CFAR reference and sector time
+delta (µs). The 16-bit range wraps at 65.536 m. Mode transitions
+can produce apparent near returns from longer ranges.
+
+#### Live display
+
+`--plot` shows three forward-up maps in metres, with positive y to the
+left. Counts, z and strength statistics use 3D distance from each
+origin and `--plot-range-m`. Packet totals include out-of-range points.
+
+- **Raw returns** uses antenna coordinates with the default 180°
+  mounting yaw. Orange marks reported ranges below 2 m. Press **n**
+  to zoom this map to 2 m.
+- **Candidates** counts PCLA dots and shows visible/total clusters.
+  Large dots reach 90% of their cluster's full-packet peak. Press
+  **w** to toggle the dark Wire rings. Tracks update independently
+  and can persist after the dots disappear.
+- **Wire tracks** shows horizontal tracks. Ring area scales with log
+  strength between 200 and 16,000. Filled sectors come from the
+  latest `1E62` or `1E32` report. Both maps use body coordinates.
+
+Press **t** to cycle terrain colours and **v** to expand or restore
+the side view and ground map. The lower panels show the last 0.5 s
+of near returns, range over time,
+a side view including vertical tracks, ground density and the history
+of upward distance, downward distance and fused height in metres.
+The `1E61` rate covers all three subtypes. `Ground` counts points in
+the heatmap divided by the latest ground packet's total. The map
+covers ±15 m or the selected range, whichever is smaller, and keeps
+points from −10 m to +1 m in z. Cyan rings mark 0.5 m cells hit in
+at least two scans and at least 10% of the ground scans in the window.
+
+UDP can deliver either packet first. The GUI checks the unsigned
+radar-clock difference `(PCLA_us - 00F0_us) mod 2^32` against a
+55 ms upper bound (exclusive). At 900 rpm this allows for PCLA
+processing time while staying below the interval between scans.
+Matching by absolute time difference can select the next scan.
+
+When the timestamps disagree, the GUI waits up to 50 ms past the
+scheduled redraw for the other packet. It then displays the latest
+fresh data from each stream and labels the maps `PCLA unpaired` in
+the Raw header. Avoid comparing individual points across maps while
+this label is visible. Each stream expires independently after
+`--plot-wire-window-sec`. An empty scan clears its points and shows
+a zero count. `No update` means the previous packet expired.
 
 ---
 
@@ -187,15 +270,21 @@ All V1 keys are `0x0100xxxx`.
 #### `0x1E21` flight_pos
 
 - Length check = 66, NaN check on several floats/doubles
-- `payload[0..15]`: 4× f32 quaternion
-- `payload[16..27]`: 6× int16 position + velocity (×0.001 m/mps)
-- `payload[28..33]`: 3× int16 aux (×0.01)
+- `payload[0..15]`: 4× f32 quaternion (w, x, y, z)
+- `payload[16..27]`: 6× int16 angular rates and accelerations (×0.001)
+- `payload[28..33]`: 3× int16 velocity (×0.01 m/s), named `aux` in the client
+- `payload[34..37]`: f32 barometric height in metres
 - `payload[38]`: flight mode → `g_flight_mode_from_fc` (byte_283295)
-- `payload[39]`: bitfield — bit0 `unk_283294`, bit3 `unk_283297`
-- `payload[40..55]`: double latitude / longitude
-- `payload[56]`: GPS valid byte
-- `payload[57..64]`: 8-byte time
-- `payload[65]`: pose tag
+- `payload[39]`: bit 0 `fc_vel_flag` controls tracker cadence, bit 3 `fc_spray_state`
+- `payload[40..55]`: double latitude / longitude in radians
+- `payload[56]`: FC counter (legacy client option `--gps-valid`)
+- `payload[57..64]`: u64 FC time in microseconds
+- `payload[65]`: sync flag (client option `--pose-tag`)
+
+The stationary bench uses zero motion and zero coordinates. The
+client writes `--pos-*` and `--vel-*` to offsets 16–27 and
+passes latitude and longitude through unchanged. Nonzero motion
+options do not implement the layout above.
 
 Side effects: sets `unk_28453C = 1` (FC keepalive flag, watched by
 `monitor_fc_uart_keepalive_and_disconnect`), updates height-fusion
@@ -208,6 +297,11 @@ Length = 7. `payload[0]` is sub_id; sub_id 1 or 3 calls
 DUML `cmd_set=0x1E cmd_id=0x83` (hms_switch) with a 500 ms ACK
 timeout. The ACK handler writes `unk_282DEC = 2` (motor run-gate
 open) when payload[1] != 0.
+
+On exit the client requests a stop over UDP, waits 150 ms, then
+sends a zero-speed `1E80` directly to the ESC if the CAN bridge is
+open. Either send failing gives a nonzero exit code. Check the
+signed RPM at `1E0F` +29 to confirm the motor has actually stopped.
 
 #### `0x1E25` flight_debug
 
@@ -226,8 +320,24 @@ correction when `g_pitch_correction_enable` is set.
 
 #### `0x1E27` time_sync
 
-Length = 82. Full payload copied to a global sync state area; used
-for tick-base compensation based on local board tick count.
+The ESC sends `0x1E27` from `0x18` to `0x78`. A 16-byte prefix
+contains a u32 counter, two status bytes, an i16 angle and a u64 FC
+timestamp. The remaining 66 bytes hold the entire `0x1E21` pose.
+The FC time at offsets 8 and 73 must match. The bench client uses
+its monotonic clock and a zero pulse angle. The embedded pose uses
+sync flag 1 by default. Without a simultaneous encoder sample, the
+clock offset is approximate. In `1E61` at +63, bit 0 reflects the
+zero status byte at +5 and bit 5 indicates a sync counter gap.
+
+The startup angle check runs once. The radar requests position mode
+with `1E81` and checks for mode 2 in `1E0F` at +28. After deciding
+the result it sends `1E0D` (7 bytes, success at +2) to the ESC.
+The CAN bridge forwards these packets unchanged. Reopening the
+client cannot repeat the check. The GUI shows failure or timeout
+when a fresh `1E61` has bit 3 set at +63. Otherwise a fresh `1E62` or `1E32`
+with +111 bit 0 set indicates radar-reported ramp and sync success.
+With neither indication the display reads `unconfirmed`. This check
+does not independently confirm the ESC angle reference.
 
 #### `0x1EFC` data_transfer_req
 
@@ -240,42 +350,42 @@ sends results as V1 `0x1EFD` frames.
 
 ## 4. 1E62 / 1E32 — fusion avoidance result
 
-Built by `fusion_avoid_periodic_build_and_send_1E62_1E32` (0x3FBAC).
-Triggered every 6th `fusion_periodic_callback` (10 s). `0x1E62` is
-always sent to (type=6, id=3) = FC; `0x1E32` is sent every other tick
-to (type=0, id=2) = alt receiver.
+`0x3FBAC` sends `1E62` to the FC every six 10 ms ticks. Every second
+report is copied to `1E32` with its own counter. The first 115 bytes
+match. Recorder events `0x3096` and `0x3092` confirm the fields and
+sector array respectively.
 
-Payload (116 B, layout at global `0x284548`):
+With the client defaults, `0x50E38` clears the horizontal sectors on
+every tick (`1E25[31]` bit 3 clear). After the mode and height gates,
+`0x5494C` runs the tracker and rebuilds sectors only on a new detection
+batch (`1E21[39]` bit 0 clear). With no batch the scores stay unchanged.
+An empty batch still ages the tracks. A periodic report can therefore
+have empty sectors between two scans of a stationary obstacle. With
+`1E21[39]` bit 0 set, the tracker runs on every eligible tick.
 
-| offset    | field                                              |
-| --------- | -------------------------------------------------- |
-| +0        | marker byte (fixed `6`)                            |
-| +1        | reserved                                           |
-| +2..+3    | u16 status flags                                   |
-| +4..+5    | u16 `btm_avoid_dis_cm` (default 10000)             |
-| +6..+7    | u16 `up_avoid_dis_cm` (default 10000)              |
-| +8..+103  | 16 × 6 B sector entries                            |
-| +104      | rolling counter                                    |
-| +105..+106| u16 `height_kalman_cm` (Kalman-fused AGL height)   |
-| +107..+108| u16 `height_filtered_cm`                           |
-| +109..+110| u16 `height_confidence`                            |
-| +111..+115| reserved                                           |
+| Offset | Field in the 116-byte payload |
+| --- | --- |
+| 0–1 | Type and version (`06 00`) |
+| 2, 3 | Connection flags, pedestrian warning |
+| 4–5, 6–7 | u16 upward and downward distances in cm. 10000 means unavailable, zero is valid. |
+| 8 | Sector count (16) |
+| 9–104 | 16 contiguous `<HHh` entries |
+| 105–106 | u16 fused height (cm) |
+| 107–108 | i16 terrain slope (0.01°) |
+| 109, 110 | u8 confidence, u8 height valid |
+| 111–114 | Bit 0 at +111 indicates completed speed ramp and angle sync |
+| 115 | Rolling counter |
 
-6-byte sector entry (first byte is a header, subsequent entries' +0
-is the previous entry's distance high byte — the distance u16 at +5
-straddles into the next entry's header slot):
+`0x50A54` writes azimuth and elevation in 0.01° and signed slant range
+in cm. The empty tuple is `(9000, 0, 10000)`. Sector `i` starts at
+`i × 22.5°` clockwise from forward. The horizontal radius is
+`range × cos(elevation)`.
 
-| byte  | field                         |
-| ----- | ----------------------------- |
-| +0    | header (0x10 first entry)     |
-| +1..+2| u16 azimuth centideg (×100°)  |
-| +3..+4| u16 elevation centideg        |
-| +5    | distance low byte             |
-
-Default "no obstacle" entry: azimuth=9000 (90°), elevation=0,
-distance=10000 cm. Source: `avoid_entries_build_16_sectors` (0x50A54),
-which reads a 0x224-byte snapshot via `copy_avoidance_state_from_global`
-(0x5BEB4) from `unk_CD44330`.
+The upward result is a minimum. An ordinary track within 2 m
+horizontally and at z ≥ 0 can supply both a sector and the upward
+distance. The vertical component is truncated to centimetres.
+The downward field is unavailable when the height-valid byte at
++110 is clear.
 
 ---
 
@@ -300,17 +410,18 @@ Additional filters inside `pcl_avoidance_main_process` (terrain_mode
 Grid: azimuth ±120° at 1.5°, range 0..20 m (or 30 m when
 `byte_CC82448==1`) at 0.5 m.
 
-`pcla_build_and_send_perception_msg_1E61` adds: distance < 2.0 m
-drops, angle/SNR/speed/ground-plane checks.
+The PCLA prefilter in `0x4E370` depends on the radar RF profile
+(`0x64E78`). For profile 1, `0x4F164` rejects slant ranges below
+2 m before clustering. Exactly 2 m passes this test. The other path
+at `0x4F500` rejects coarse range bins ≤ 2. The ground filter above
+runs separately.
 
 ### 1.6 m height gate
 
-`sub_5494C` (0x54C74), invoked from `fusion_periodic_callback` every
-10 s. When `flight_mode == 2` and the fused height `flt_CACBDB0 < 1.6`,
-the avoidance + sector state snapshots are zeroed for the frame. A
-counter at `word_CACDEB2` increments each invocation and bypasses the
-gate once it exceeds 300 (≈ 50 min); it is reset when flight_mode
-leaves 2/4.
+`0x3FB90` schedules `0x3FE78` every 10,000 µs. During the first 300
+mode-2 ticks (about 3 s), `0x5494C` clears tracks and sectors when
+fused height is below 1.6 m. Mode 4 preserves the counter. Other
+modes reset it.
 
 Height source chain:
 `flt_CACBDB0` ← Kalman in `ground_points_height_fusion_periodic_publish`
@@ -443,7 +554,7 @@ High:
 Medium:
 - Exact semantics of V1 `wire[8]` ack/flag bit fields
 - Exact radar-UDP ↔ FC-topic routing inside `dji_perception`
-- `0x00F0` fragment header and reassembly protocol
+- `0x00F0` multi-fragment reassembly on the bench
 
 Open:
 - Full 69 B 1E61 header field-by-field semantics
